@@ -15,7 +15,7 @@ dsh plugin --profile web add github:longjoel/dsh-tiiny
 
 | | |
 | --- | --- |
-| **Speech** | `tiiny_speech_design` (describe a voice, save it by name), `tiiny_speech` (replay it, or a preset), `tiiny_speech_voices`, and `tiiny_speech_run` for headless use |
+| **Speech** | `tiiny_speech` — one tool for a described voice (`describe=`, saved with `name=`), a saved voice (`voice=`), or a preset (`preset=`) — plus `tiiny_speech_voices` to list what exists |
 | **Images** | `tiiny_image_generate`, `tiiny_image_edit` on the device's image models |
 | **3D** | `tiiny_image_to_3d`: Hunyuan3D shape → texture → painted GLB |
 | **Device** | `tiiny_status`, `tiiny_models`, `tiiny_load`, `tiiny_unload`, `tiiny_wifi`, `tiiny_jobs` |
@@ -180,8 +180,7 @@ otherwise idle (see **The Tiiny is a shared device** below).
 
 | Tool | What it does |
 | --- | --- |
-| `tiiny_speech_design` | Speak text in a voice described in plain words; `name` saves the voice for reuse |
-| `tiiny_speech` | Speak text in a saved voice (`voice=<name>`), a preset (`preset=F1`), or with a style instruction |
+| `tiiny_speech` | Speak text in a described voice (`describe=`, optionally saved with `name=`), a saved voice (`voice=`), or a preset (`preset=`) |
 | `tiiny_speech_voices` | Running speech models, their modes, preset names and languages, and the saved voice library |
 
 **Voice design** (`Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`) turns a description
@@ -302,8 +301,8 @@ and a readable reason instead of failing silently.
 ## Background jobs and progress
 
 Long device work does not block the conversation. `tiiny_image_to_3d`,
-`tiiny_image_generate`, `tiiny_image_edit`, `tiiny_speech_design`,
-`tiiny_speech`, and `tiiny_speech_run` all run in the background by default;
+`tiiny_image_generate`, `tiiny_image_edit`, and `tiiny_speech` all run in the
+background by default;
 pass `background: false` to wait for the result in the tool call instead. Image jobs report stages (`preparing <model>` → `generating with
 <model>` → `saving image`) while 3D reports device step counts with an ETA. The tool returns a job id at once; the work is
 registered through the harness job registry (`ctx.jobs`), so it appears in the
@@ -346,7 +345,7 @@ path in the completion notice instead.
 
 ### Speaking without a conversation
 
-`tiiny_speech_run` is the same speech engine for callers that are not in a
+`tiiny_speech` is the same speech engine for callers that are not in a
 conversation — a headless harness, a script, or a future automatic step that
 speaks a notice or a before-answer line. It takes `voice=<saved name>`,
 `preset=<name>`, or `describe=<words>`, runs through the identical job path
@@ -464,10 +463,8 @@ Tiiny Pocket**.
 | `tiiny_models` | List installed, store, or running models |
 | `tiiny_load` | Load a downloaded model into NPU memory |
 | `tiiny_unload` | Unload one model, or `model: "all"` |
-| `tiiny_speech_design` | Describe a voice in words and speak (save it with `name`) |
 | `tiiny_speech` | Speak in a saved voice, a preset, or with a style instruction |
 | `tiiny_speech_voices` | Speech models, modes, presets, languages, saved voices |
-| `tiiny_speech_run` | Headless speech: the same voices and job path, no conversation |
 | `tiiny_wifi` | Wi-Fi status / on / off / disconnect |
 | `tiiny_image_generate` | Draw an image on the device's image models |
 | `tiiny_image_edit` | Modify an existing image with an edit-capable model |

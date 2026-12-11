@@ -30,14 +30,14 @@ can resume.
 
 ## Phase B — voice (~5 min)
 
-4. **Design and save**: `tiiny_speech_design`, text "The archive is open.
+4. **Design and save**: `tiiny_speech` with `describe`, text "The archive is open.
    Mind the brass rail.", describe "A low, unhurried man in his fifties, dry
    humour, slight rasp, like a museum guide after hours.", `name="e2e-narrator"`,
    `format="wav"`, `background: false`. If no design model is available, print
    SKIP with the refusal and continue; later voice steps will also skip.
 5. **Reuse by name**: `tiiny_speech`, `voice="e2e-narrator"`, `format="mp3"`,
    different text. Confirm the same voice name comes back.
-6. **Second described voice**: `tiiny_speech_design`, `describe` "A bright,
+6. **Second described voice**: `tiiny_speech` with `describe`, `describe` "A bright,
    fast-talking young woman, energetic and cheerful.", `name="e2e-guide"`,
    `format="wav"`, `background: false`. Two saved voices prove the library is not
    a single slot.
@@ -46,7 +46,7 @@ can resume.
 8. **Bad voice file refusal**: `tiiny_speech` with `reference_path` pointing at a
    file that does not exist. Must fail with a readable "cannot read" message, not
    a stack trace.
-9. **Background voice job**: `tiiny_speech_run` with `describe` and default
+9. **Background voice job**: `tiiny_speech` with `describe` and default
    `background`. Capture the returned job id, then call `tiiny_jobs` with that
    exact id. It must resolve — "not found" is a failure. Report `tiiny_jobs`
    status and any progress line.

@@ -1532,23 +1532,27 @@ async function validateSpeechRequest(config, request, libraryDir) {
     const instances = await speechInstances(config).catch(() => [])
     const known = instances.flatMap((m) => m.speakers)
     const saved = savedNames(libraryDir)
+    // A model can be preset-capable while its speaker list is unknown (its
+    // instance endpoint may be unreachable). Refusing then blocks a working
+    // call, so the capability decides and the device validates the name.
+    const presetCapable = instances.some((m) => m.modes.includes('preset') || m.modes.includes('custom_voice') || m.modes.includes('instruct'))
     if (!request.model) {
       if (known.length > 0 && !known.includes(request.preset)) {
         throw new Error(`"${request.preset}" is not a preset voice on a running speech model (${known.slice(0, 12).join(', ')}${known.length > 12 ? ', …' : ''}). `
           + `Saved voices: ${saved.join(', ') || 'none'} (pass them as voice=<name>).`)
       }
-      if (known.length === 0) {
-        // No preset-capable model is running, so the name cannot be checked. Say
-        // what a preset is, which model provides them, and that saved voices are
-        // an alternative — otherwise the caller learns nothing from the refusal.
-        const presetCapable = (await settle(api(config, '/api/v1/models/').catch(() => ({ data: [] }))))
+      if (known.length === 0 && !presetCapable) {
+        // Nothing that can speak a preset is running, so the name cannot be
+        // checked. Say what a preset is, which model provides them, and that
+        // saved voices and design are alternatives.
+        const installed = (await settle(api(config, '/api/v1/models/').catch(() => ({ data: [] }))))
           .value?.data?.filter((m) => (m.capabilities ?? []).includes('voice') && (m.supported ?? []).some((x) => /custom voice/i.test(x)))
           .map((m) => m.model_id) ?? []
         throw new Error(`No preset-capable speech model is running, so "${request.preset}" cannot be checked. `
-          + `Presets come from a Custom Voice model${presetCapable.length ? ` (installed: ${presetCapable.join(', ')}; load one with tiiny_load)` : ''}; `
-          + `for example F1-F5 and M1-M5 on Supertonic. `
-          + `Saved voices you can use instead: ${saved.join(', ') || 'none'} (pass them as voice=<name>), `
-          + `or describe a new voice with tiiny_speech_design.`)
+          + `Presets come from a Custom Voice model${installed.length ? ` (installed: ${installed.join(', ')}; load one with tiiny_load)` : ''}; `
+          + 'for example F1-F5 and M1-M5 on Supertonic. '
+          + `Saved voices you can use instead: ${saved.join(', ') || 'none'} (pass them as voice=<slug>), `
+          + 'or describe a new voice with describe="…".')
       }
     }
     return
@@ -1664,6 +1668,10 @@ function resolveVoiceRequest(args, root = null) {
       savedVoice = saved
       describe = saved.description ?? null
       name = name ?? saved.slug
+    } else if (VOICE_SLUG.test(normalizeVoiceName(named))) {
+      const available = savedNames(root).join(', ') || 'none'
+      throw new Error(`No saved voice named "${named}". Saved voices: ${available}. `
+        + 'To use a voice the model ships instead, pass it as preset=<name> (list them with tiiny_speech_voices).')
     } else {
       preset = named
     }
@@ -1723,7 +1731,19 @@ async function synthesize(config, instance, request, { dir, signal, onProgress }
     if (request.kind === 'instruct') body.instructions = request.instruction
   }
   onProgress?.({ line: `speaking with ${instance.display_name} (${request.kind}, ${instance.port})` })
-  const result = await speechCall(config, instance, body, { signal })
+  let result
+  try {
+    result = await speechCall(config, instance, body, { signal })
+  } catch (error) {
+    // The device owns the speaker list; when it rejects a name, say how to find
+    // the valid ones rather than leaving the raw 400 alone.
+    if (/Unsupported speaker/i.test(String(error?.message ?? error))) {
+      const known = instance.speakers?.length ? ` Known presets: ${instance.speakers.join(', ')}.` : ''
+      const detail = String(error.message).replace(/^[^:]*:\s*/, '')
+      throw new Error(`${detail}${known} List what this model accepts with tiiny_speech_voices, or describe a new voice with describe="…".`)
+    }
+    throw error
+  }
   if (/audio\/pcm|audio\/l16/.test(result.mediaType)) {
     notes.push('The device returned headerless PCM; convert it before players accept it.')
   }
@@ -2948,7 +2968,7 @@ function formatRunning(running) {
 export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext, cleanupAudit, imageModelSummary, PLUGIN_VERSION }
 
 /** Speech tool registration, exported so a test can run it against a real job registry. */
-export const __jobTesting = { registerSpeechTools, registerSpeechRunTool, startTiinyJob }
+export const __jobTesting = { registerSpeechTools, startTiinyJob }
 
 /** Speech engine internals for tests: pure helpers plus the real device calls. */
 export const __speechTesting = {
@@ -2983,15 +3003,22 @@ async function conversationVoiceLibrary(child, exec, config) {
  */
 function registerSpeechTools(child, config) {
   child.tools.register({
-    name: 'tiiny_speech_design',
-      timeoutMs: 300000,
-    description: 'Speak text in a voice described in plain words (voice design): the Tiiny synthesizes a voice from gender, age, timbre, pitch, pace, accent, emotion and delivery. '
-      + 'Pass name whenever the user may want the voice again: it is saved to the voice library and reused later with tiiny_speech voice=<name> (the design model re-renders the same voice from the stored description). '
-      + 'Omit name only for a one-off audition. Needs a running voice-design model; on a shared device one is loaded only when the NPU is otherwise idle. Returns the saved audio path, duration and audio format; runs in the background by default.',
+    name: 'tiiny_speech',
+    timeoutMs: 300000,
+    description: 'Speak text on the Tiiny. One tool for every kind of voice; choose it by which argument you give:\n'
+      + '- describe="…" — a NEW voice from words (gender, age, timbre, pace, accent, emotion). Add name="<slug>" to save it and reuse it later; omit name for a one-off audition.\n'
+      + '- voice="<slug>" — replay a saved voice exactly as it was saved.\n'
+      + '- preset="F1" — a voice the running model ships (list them with tiiny_speech_voices). Add instructions="…" for style on top.\n'
+      + 'Describing with a name that already exists replaces that saved voice. '
+      + 'The Tiiny is shared: a running speech model is used as-is, and one is loaded only when the NPU is otherwise idle — pass force: true to load anyway and evict the current models (they are reported). '
+      + 'Returns a job id by default (collect it with tiiny_jobs <id>); pass background: false to wait when the model is already running.',
     parameters: params({
       text: { type: 'string', description: 'What to speak. For an audition, one or two short sentences are enough.' },
-      describe: { type: 'string', description: 'Natural-language voice description: gender, age, timbre, pitch, pace, accent/region, emotion, energy, and delivery. Example: "A warm mature woman in her sixties, low smoky alto, slow and deliberate, calm and reassuring like a late-night radio host."' },
-      name: { type: 'string', description: 'Saved-voice name (lowercase letters, digits, dashes, underscores), e.g. "narrator-alto". Saved voices are reused by name. Pass it whenever the user wants this voice again.' },
+      describe: { type: 'string', description: 'Design a new voice from this description: gender, age, timbre, pitch, pace, accent/region, emotion, energy, delivery. Example: "A warm mature woman in her sixties, low smoky alto, slow and deliberate, reassuring like a late-night radio host."' },
+      name: { type: 'string', description: 'With describe: save the designed voice under this slug (lowercase letters, digits, dashes, underscores) so later calls can use voice="<slug>". Without describe, re-renders the named saved voice.' },
+      voice: { type: 'string', description: 'Saved voice slug to replay, e.g. "narrator-alto".' },
+      preset: { type: 'string', description: 'Preset/speaker name the running model ships, e.g. F1-F5 or M1-M5 on Supertonic (see tiiny_speech_voices).' },
+      instructions: { type: 'string', description: 'Style instruction applied on top of a preset voice (emotion, pace, delivery), when the model supports it.' },
       ...SPEECH_ARGS,
     }, ['text']),
     output: { schema: speechResultSchema(), render: (_args, value) => renderSpeechResult(value), presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}) },
@@ -2999,36 +3026,14 @@ function registerSpeechTools(child, config) {
       const text = String(args.text ?? '').trim()
       if (!text) throw new Error('text is required.')
       const request = resolveVoiceRequest(args, await conversationVoiceLibrary(child, exec, config))
-      if (!request) throw new Error('Describe the voice with describe, or pass voice=<saved name> or preset=<name>.')
-      return await runSpeechTool(child, exec, config, { request: { ...request, text }, args, kind: 'speech', label: `Voice: ${text.slice(0, 60)}` })
-    },
-  })
-
-  child.tools.register({
-    name: 'tiiny_speech',
-      timeoutMs: 300000,
-    description: 'Speak text on the Tiiny in a voice you choose: a saved voice by name (voice=<name>, from tiiny_speech_design), a preset the model ships (preset, see tiiny_speech_voices), or a style instruction on a preset (instructions). '
-      + 'For a brand-new voice described in words, use tiiny_speech_design (it saves the voice by name), then reuse that name here. '
-      + 'The Tiiny is shared: presets need a speech model loaded, and one is only loaded automatically when no other model is (pass force: true to evict). '
-      + 'Returns the saved audio path and duration; runs in the background by default.',
-    parameters: params({
-      text: { type: 'string', description: 'What to speak.' },
-      voice: { type: 'string', description: 'Saved voice name (from tiiny_speech_design name=).' },
-      preset: { type: 'string', description: 'Preset/speaker name the model ships (see tiiny_speech_voices); for example F1-F5 and M1-M5 on Supertonic.' },
-      instructions: { type: 'string', description: 'Style instruction for a preset voice (emotion, pace, delivery), when the model supports it.' },
-      ...SPEECH_ARGS,
-    }, ['text']),
-    output: { schema: speechResultSchema(), render: (_args, value) => renderSpeechResult(value), presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}) },
-    async execute(args, exec) {
-      const text = String(args.text ?? '').trim()
-      if (!text) throw new Error('text is required.')
-      const request = resolveVoiceRequest(args, await conversationVoiceLibrary(child, exec, config))
-      // A designer argument means a new voice; a saved voice named in `voice`
-      // is a design too, and precisely what this tool should replay.
-      if (request && request.kind === 'design' && !request.savedVoice) {
-        throw new Error('Describing a new voice belongs in tiiny_speech_design (which can save it by name); tiiny_speech plays an existing voice.')
+      if (!request) {
+        throw new Error('Choose a voice: describe="…" for a new one, voice="<slug>" for a saved one, or preset="F1" for a shipped one. '
+          + 'List what exists with tiiny_speech_voices.')
       }
-      return await runSpeechTool(child, exec, config, { request: request ? { ...request, text } : null, args, kind: 'speech', label: `Speech: ${text.slice(0, 60)}` })
+      const label = request.savedVoice ? `Voice ${request.savedVoice.slug}: ${text.slice(0, 50)}`
+        : request.description && !request.reference ? `Design ${request.name ?? '(one-off)'}: ${text.slice(0, 50)}`
+        : `Speech ${request.preset ?? ''}: ${text.slice(0, 50)}`
+      return await runSpeechTool(child, exec, config, { request: { ...request, text }, args, kind: 'speech', label })
     },
   })
 
@@ -3061,42 +3066,7 @@ function registerSpeechTools(child, config) {
   }))
 }
 
-/**
- * Headless speech: the harness itself speaks, without a conversation, through
- * the same engine and background-job path as the conversation tools.
- */
-function registerSpeechRunTool(tools, child, config) {
-  tools.register({
-    name: 'tiiny_speech_run',
-      timeoutMs: 300000,
-    description: 'Speak text on the Tiiny without a conversation: run headless speech with the same voices as tiiny_speech (a saved voice by name, a preset, or a described voice). '
-      + 'Runs as a Tiiny background job, registered in the harness job registry, and its completion notice carries the saved audio path (background: false waits and returns it). '
-      + 'Use it for announcements, narration you will attach to a file, or a spoken version of something you produced. '
-      + 'Check tiiny_status / tiiny_models view=running first: on a busy shared device, speech uses what is already loaded and refuses to evict other models unless force is set.',
-    parameters: params({
-      text: { type: 'string', description: 'What to speak.' },
-      voice: { type: 'string', description: 'Saved voice name (from tiiny_speech_design).' },
-      preset: { type: 'string', description: 'Preset/speaker name a loaded speech model ships (see tiiny_speech_voices).' },
-      describe: { type: 'string', description: 'Describe a new voice in words instead of naming one, e.g. "a calm broadcaster, mid-range, unhurried".' },
-      instructions: { type: 'string', description: 'Style instruction for a preset voice.' },
-      ...SPEECH_ARGS,
-    }, ['text']),
-    output: { schema: speechResultSchema(), render: (_args, value) => renderSpeechResult(value), presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}) },
-    async execute(args, exec) {
-      const text = String(args.text ?? '').trim()
-      if (!text) throw new Error('text is required.')
-      const request = resolveVoiceRequest(args, config.voicesDir ?? null)
-      if (!request) throw new Error('Choose a voice: voice=<saved name>, preset=<name>, or describe=<words>.')
-      // A headless harness may mount only the job registry: fall back to the
-      // process working directory so the file still lands somewhere explicit.
-      const target = {
-        ...child,
-        workingDirectory: child.workingDirectory ?? { ensure: async () => process.cwd() },
-      }
-      return await runSpeechTool(target, exec ?? {}, config, { request: { ...request, text }, args, kind: 'speech', label: `Speech: ${text.slice(0, 60)}` })
-    },
-  })
-}
+
 
 // ---------------------------------------------------------------------------
 // Model management: download, import, delete, and firmware upgrade
@@ -3497,17 +3467,6 @@ export function apply(ctx, config = {}) {
   // -------------------------------------------------------------------------
   // Headless speech: the harness can speak without a conversation.
   // -------------------------------------------------------------------------
-  {
-    const speechChild = { get: (service) => ctx.get(service) }
-    if (typeof ctx.inject === 'function') {
-      ctx.inject(['workingDirectory'], (sessionCtx) => {
-        speechChild.workingDirectory = sessionCtx.workingDirectory
-      })
-    }
-    // The tool registry lives on the host context, not on the service stub.
-    registerSpeechRunTool(ctx.tools, speechChild, config)
-  }
-
   // -------------------------------------------------------------------------
   // Image tools: need the attachment store and the session working directory.
   // -------------------------------------------------------------------------

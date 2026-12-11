@@ -13,7 +13,7 @@ think it is redundant; a skip must say why.
 2. **Voice inventory.** Run `tiiny_speech_voices`. Report which voice modes are
    available and whether any saved voices exist.
 
-3. **Design and save a voice.** Run `tiiny_speech_design` with:
+3. **Design and save a voice.** Run `tiiny_speech` with `describe` and `name`,
    - `text`: "Welcome to lab seventeen. The observation deck is this way."
    - `describe`: "A warm mature woman in her sixties, low smoky alto, slow and
      deliberate, reassuring like a late-night radio host."

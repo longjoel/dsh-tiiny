@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-11
+
+### Breaking
+
+- **Speech is one tool.** `tiiny_speech_design` and `tiiny_speech_run` are gone;
+  `tiiny_speech` now covers every voice, chosen by which argument you pass:
+  `describe=` (a new voice, saved with `name=`), `voice=` (replay a saved one),
+  `preset=` (one the model ships, with optional `instructions=`). The catalog
+  drops from 18 tools to 16 and from 5,548 to 4,714 description characters.
+
+### Fixed
+
+- **An unknown `voice=` was silently retried as a preset**, so a typo produced
+  "no preset model is running" instead of naming the missing voice. It now says
+  which saved voices exist and suggests `preset=` if that was meant.
+- **A preset-capable model whose speaker list could not be read was treated as
+  incapable**, refusing valid preset calls. The capability now decides, and the
+  device validates the name.
+- A speaker name the device rejects now returns guidance to the caller
+  (`tiiny_speech_voices`, or `describe=` for a new voice) rather than the raw 400.
+
 ## [0.18.0] - 2026-12-11
 
 ### Changed
