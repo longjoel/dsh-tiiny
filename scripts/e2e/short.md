@@ -39,11 +39,19 @@ think it is redundant; a skip must say why.
    product photo, centered", `background: false`. Report the saved path and the
    pixel dimensions.
 
-7. **Check the same model can list what it did.** Run `tiiny_models view=running`
-   and report which image model served the request.
+7. **Edit it.** Run `tiiny_image_edit` on the step-6 file with the prompt
+   "make the lamp shade deep red and add a soft shadow to the right",
+   `background: false`, saved to `e2e-lab/lamp-red.png`. Report the output path
+   and confirm its byte size differs from the original.
 
-8. **Write the report.** Create `e2e-lab/REPORT.md` containing:
-   - a table of steps 1–7 with verdict and one-line observation,
+8. **Check the running state.** Run `tiiny_models view=running` and report which
+   models are serving.
+
+`assert.sh` also expects a second image file and a saved voice, so do not skip
+steps 3 and 7 — a skipped step shows up as a failed assertion, not a skip.
+
+9. **Write the report.** Create `e2e-lab/REPORT.md` containing:
+   - a table of steps 1–8 with verdict and one-line observation,
    - every artifact path with its byte size and, for media, its duration,
    - the refusal text from step 5,
    - the NPU free percentage at the end,

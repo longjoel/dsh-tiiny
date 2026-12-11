@@ -1529,10 +1529,27 @@ async function speechCall(config, instance, body, { signal } = {}) {
 async function validateSpeechRequest(config, request, libraryDir) {
   if (request.kind === 'preset' || request.kind === 'instruct') {
     if (!request.preset || !String(request.preset).trim()) throw new Error('preset is required for a preset voice.')
-    const known = (await speechInstances(config).catch(() => [])).flatMap((m) => m.speakers)
-    if (known.length > 0 && !known.includes(request.preset) && !request.model) {
-      throw new Error(`"${request.preset}" is not a preset voice on a running speech model (${known.slice(0, 12).join(', ')}${known.length > 12 ? ', …' : ''}). `
-        + `Saved voices: ${savedNames(libraryDir).join(', ') || 'none'} (pass them as voice=<name>).`)
+    const instances = await speechInstances(config).catch(() => [])
+    const known = instances.flatMap((m) => m.speakers)
+    const saved = savedNames(libraryDir)
+    if (!request.model) {
+      if (known.length > 0 && !known.includes(request.preset)) {
+        throw new Error(`"${request.preset}" is not a preset voice on a running speech model (${known.slice(0, 12).join(', ')}${known.length > 12 ? ', …' : ''}). `
+          + `Saved voices: ${saved.join(', ') || 'none'} (pass them as voice=<name>).`)
+      }
+      if (known.length === 0) {
+        // No preset-capable model is running, so the name cannot be checked. Say
+        // what a preset is, which model provides them, and that saved voices are
+        // an alternative — otherwise the caller learns nothing from the refusal.
+        const presetCapable = (await settle(api(config, '/api/v1/models/').catch(() => ({ data: [] }))))
+          .value?.data?.filter((m) => (m.capabilities ?? []).includes('voice') && (m.supported ?? []).some((x) => /custom voice/i.test(x)))
+          .map((m) => m.model_id) ?? []
+        throw new Error(`No preset-capable speech model is running, so "${request.preset}" cannot be checked. `
+          + `Presets come from a Custom Voice model${presetCapable.length ? ` (installed: ${presetCapable.join(', ')}; load one with tiiny_load)` : ''}; `
+          + `for example F1-F5 and M1-M5 on Supertonic. `
+          + `Saved voices you can use instead: ${saved.join(', ') || 'none'} (pass them as voice=<name>), `
+          + `or describe a new voice with tiiny_speech_design.`)
+      }
     }
     return
   }

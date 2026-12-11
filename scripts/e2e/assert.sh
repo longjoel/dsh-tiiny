@@ -71,20 +71,27 @@ else
   fail voice.saved "no saved voice at $VOICE_META (step 3 did not save, or name differs)"
 fi
 
-IMAGE=$(find "$WS/tiiny-images" -type f \( -name '*.png' -o -name '*.jpg' \) 2>/dev/null | head -1)
+# Search the lab directory and the default output folder only. Searching the
+# whole workspace picks up the plugin's own docs screenshots and then compares
+# two of those against each other, which passes for the wrong reason.
+image_candidates() {
+  find "$LAB" "$WS/tiiny-images" -type f \( -name '*.png' -o -name '*.jpg' \) 2>/dev/null | sort
+}
+IMAGE=$(image_candidates | head -1)
 if need_file image.source "$IMAGE"; then
   D=$(dims "$IMAGE"); in_range image.dimensions "${D%%x*}" 256 4096 px-wide
 fi
 
-EDITED=$(find "$WS/tiiny-images" -type f \( -name '*.png' -o -name '*.jpg' \) 2>/dev/null | sort | sed -n 2p)
+EDITED=$(image_candidates | sed -n 2p)
 if [ -n "$EDITED" ] && [ -n "$IMAGE" ]; then
   SRC=$(stat -c %s "$IMAGE"); DST=$(stat -c %s "$EDITED")
   [ "$SRC" != "$DST" ] && pass image.edited "src ${SRC}B -> edit ${DST}B" \
     || fail image.edited "edited file identical in size to source (${SRC}B); was it a copy?"
 else
-  fail image.edited "expected two image files under tiiny-images/"
+  fail image.edited "expected two image files in the workspace"
 fi
 
+if [ "$QUICK" -eq 0 ]; then
 SVG=$(find "$WS" -name '*.svg' 2>/dev/null | head -1)
 [ -n "$SVG" ] && pass vector.svg "$(basename "$SVG")" || fail vector.svg "no .svg anywhere in workspace"
 
@@ -104,6 +111,11 @@ fi
 
 VIDEO=$(find "$WS" -name 'assemble*' -o -name '*.mp4' 2>/dev/null | head -1)
 [ -n "$VIDEO" ] && pass video.exists "$(basename "$VIDEO")" || fail video.exists "no assembled video"
+else
+  skip vector.svg "quick mode: the short test does not exercise media tools"
+  skip animation.duration "quick mode"
+  skip video.exists "quick mode"
+fi
 
 if [ "$QUICK" -eq 0 ]; then
   GLB=$(find "$WS/tiiny-3d" -name '*.glb' 2>/dev/null | head -1)
@@ -123,11 +135,15 @@ REPORT="$LAB/REPORT.md"
 if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
   grep -qi 'NOT_A_REAL_VOICE' "$REPORT" && pass refusal.preset "report mentions the preset probe" \
     || fail refusal.preset "report does not mention the NOT_A_REAL_VOICE probe"
-  # A PASS row for the refusal step itself is suspicious: the call should fail.
-  if grep -Ei 'preset.*(PASS|succeeded)' "$REPORT" >/dev/null 2>&1; then
-    fail refusal.preset-verdict "report claims the bad preset succeeded"
+  # Only a claim that the bad preset *worked* is a failure. The report's own
+  # "PASS" verdict for the refusal step is expected, so do not match on PASS
+  # near the word preset — that flagged a correct report during development.
+  # A claim looks like "<probe> was accepted" or "accepted NOT_A_REAL_VOICE" with
+  # nothing negating it. The report legitimately says "refused, not accepted".
+  if grep -Ei '(NOT_A_REAL_VOICE[^.]{0,40}(was|got|is) (accepted|succeeded|worked))|(^(accepted|success)[^.]*NOT_A_REAL_VOICE)' "$REPORT" >/dev/null 2>&1; then
+    fail refusal.preset-verdict "report claims the bad preset was accepted"
   else
-    pass refusal.preset-verdict "bad preset was not reported as success"
+    pass refusal.preset-verdict "bad preset was not reported as accepted"
   fi
 else
   fail refusal.preset "no REPORT.md to check"

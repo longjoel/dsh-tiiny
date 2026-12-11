@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.4] - 2026-12-11
+
+### Fixed
+
+- **The refusal for an unknown preset was unhelpful when no preset-capable model
+  was loaded.** It said only "no speech model can do a preset voice", which tells
+  the caller nothing they can act on. It now names the model that provides
+  presets (and whether one is installed), gives an example preset range, and
+  lists the saved voices and `tiiny_speech_design` as alternatives. Found by
+  running the short end-to-end test.
+
+### Changed
+
+- `scripts/e2e/short.md` includes an image-edit step, so the script and the
+  assertions agree about what a short run produces.
+- `scripts/e2e/assert.sh`: image checks look in the lab directory and
+  `tiiny-images/` (searching the whole workspace matched the plugin's own docs
+  screenshots and compared two of them against each other, passing for the wrong
+  reason); the "bad preset was accepted" check no longer fires on a report that
+  says "refused, not accepted"; `--quick` skips the media checks the short test
+  does not exercise instead of failing them.
+
 ## [0.17.3] - 2026-12-11
 
 ### Added
