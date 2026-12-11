@@ -2796,7 +2796,12 @@ function params(properties = {}, required = []) {
   return { type: 'object', additionalProperties: false, properties, required }
 }
 
-function textTool({ name: toolName, description, parameters, execute, timeoutMs }) {
+/**
+ * A tool whose result is text by default. `execute` returns a string, or
+ * `{ text, data }` when the result also has fields a model can branch on — the
+ * text is what a person reads, the data is what the output schema describes.
+ */
+function textTool({ name: toolName, description, parameters, execute, timeoutMs, output }) {
   return {
     name: toolName,
     description,
@@ -2804,13 +2809,85 @@ function textTool({ name: toolName, description, parameters, execute, timeoutMs 
     // A tool that may wait on the device declares its own deadline; dropping it
     // here silently hands the call to the harness default instead.
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
-    output: {
+    output: output ?? {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args, exec) {
       return await execute(args ?? {}, exec)
     },
+  }
+}
+
+/** Output declaration for tiiny_jobs: pollable status instead of parsed prose. */
+function jobsOutput() {
+  const jobShape = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['id', 'status'],
+    properties: {
+      id: { type: 'string', description: 'The job id; the same id job_output and job_kill accept.' },
+      kind: { type: ['string', 'null'], description: 'image, speech, 3d, download, prune…' },
+      label: { type: ['string', 'null'] },
+      status: { type: 'string', description: 'running, completed, failed, or killed.' },
+      progress: { type: ['string', 'null'], description: 'The producer\'s latest progress line.' },
+      percent: { type: ['number', 'null'] },
+      result: { type: ['string', 'null'], description: 'On completion, typically "Audio saved …" or "Image saved …" with the path.' },
+      error: { type: ['string', 'null'] },
+      elapsedSec: { type: ['integer', 'null'] },
+    },
+  }
+  return {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['text', 'jobs'],
+      properties: {
+        text: { type: 'string', description: 'The same information as readable text.' },
+        jobId: { type: ['string', 'null'], description: 'The requested id, when job_id was given.' },
+        job: { ...jobShape, description: 'The requested job, when job_id was given and found.' },
+        jobs: { type: 'array', items: jobShape, description: 'Every Tiiny job in this conversation.' },
+      },
+    },
+    render: (_args, value) => [{ type: 'text', text: value?.text ?? '' }],
+  }
+}
+
+/** Output declaration for tiiny_status: the fields a caller can branch on. */
+function statusOutput() {
+  return {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['address', 'text'],
+      properties: {
+        address: { type: 'string', description: 'Device address this status came from.' },
+        text: { type: 'string', description: 'The same status as readable text.' },
+        npuUsed: { type: ['integer', 'null'], description: 'NPU units in use (0-100 scale on this device).' },
+        npuFree: { type: ['integer', 'null'], description: 'Free NPU units; load a model when this is too small.' },
+        npuTotal: { type: ['integer', 'null'] },
+        loaded: {
+          type: 'array',
+          description: 'Models currently held in NPU memory.',
+          items: {
+            type: 'object', additionalProperties: false, required: ['model'],
+            properties: { model: { type: 'string' }, npuPercent: { type: ['integer', 'null'] }, status: { type: ['string', 'null'] } },
+          },
+        },
+        running: {
+          type: 'array',
+          description: 'Models with a serving instance, and the port it listens on.',
+          items: {
+            type: 'object', additionalProperties: false, required: ['model'],
+            properties: { model: { type: 'string' }, port: { type: ['integer', 'null'] } },
+          },
+        },
+        pending: { type: 'array', items: { type: 'string' }, description: 'Models the device is loading now.' },
+        cpuPercent: { type: ['number', 'null'] },
+        memoryPercent: { type: ['number', 'null'] },
+      },
+    },
+    render: (_args, value) => [{ type: 'text', text: value?.text ?? '' }],
   }
 }
 
@@ -3284,8 +3361,10 @@ function startSettingsJob(ctx, { kind, label, work }) {
 export function apply(ctx, config = {}) {
   ctx.tools.register(textTool({
     name: 'tiiny_status',
-    description: 'Show the Tiiny Pocket device status: NPU utilization, loaded models, CPU/RAM, and hardware device health.',
+    description: 'Show the Tiiny Pocket device status: NPU utilization, loaded models, CPU/RAM, and hardware device health. '
+      + 'Also returns those numbers as fields, so a caller can branch on free NPU without parsing the text.',
     parameters: params(),
+    output: statusOutput(),
     async execute() {
       const { address } = resolveConnection(config)
       const [npu, running, hardware] = await Promise.all([
@@ -3293,7 +3372,18 @@ export function apply(ctx, config = {}) {
         api(config, '/api/v1/models/running'),
         api(config, '/api/v1/npu/status').catch(() => null),
       ])
-      return formatStatus(address, npu, running, hardware)
+      return {
+        address,
+        text: formatStatus(address, npu, running, hardware),
+        npuUsed: npu?.npu_used ?? null,
+        npuFree: npu?.npu_available ?? null,
+        npuTotal: npu?.npu_total ?? null,
+        loaded: (npu?.models ?? []).map((m) => ({ model: m.model_id, npuPercent: m.npu_usage ?? null, status: m.status ?? null })),
+        running: (running?.instances?.running ?? []).map((i) => ({ model: i.model_id, port: i.port ?? null })),
+        pending: running?.pending ?? [],
+        cpuPercent: hardware?.cpu?.total_percent ?? null,
+        memoryPercent: hardware?.memory?.usage_percent ?? null,
+      }
     },
   }))
 
@@ -3368,6 +3458,7 @@ export function apply(ctx, config = {}) {
     description: 'List this conversation\'s Tiiny background jobs with live progress, ETA, status and saved paths. '
       + 'Pass job_id for one job; the id a speech or image tool returned is the harness job id, so job_output/job_kill accept it too. '
       + 'Use this instead of guessing ids: a job started before a harness restart no longer exists.',
+    output: jobsOutput(),
     parameters: params({
       job_id: { type: 'string', description: 'Optional job id to inspect.' },
     }),
@@ -3375,16 +3466,31 @@ export function apply(ctx, config = {}) {
       const session = exec.agent?.id
       const all = [...tiinyJobs.values()].filter((entry) => !entry.sessionId || entry.sessionId === session)
       const wanted = args.job_id === undefined ? null : String(args.job_id).trim()
+      const shape = (entry) => ({
+        id: entry.id,
+        kind: entry.kind,
+        label: entry.label,
+        status: entry.status,
+        progress: entry.progress ?? null,
+        percent: entry.percent ?? null,
+        result: entry.result ?? null,
+        error: entry.error ?? null,
+        elapsedSec: Math.round(((entry.finishedAt ?? Date.now()) - entry.startedAt) / 1000),
+      })
       if (wanted !== null) {
         const job = findTiinyJob(wanted) ?? all.find((entry) => entry.id === wanted)
         if (!job) {
           const current = all.length === 0 ? 'There are no Tiiny jobs in this conversation right now.' : `Current jobs: ${all.map((entry) => entry.id).join(', ')}.`
           throw new Error(`No Tiiny job "${wanted}". ${current} A job started before a harness restart is gone; start it again.`)
         }
-        return formatTiinyJob(job)
+        return { text: formatTiinyJob(job), jobId: job.id, job: shape(job), jobs: [shape(job)] }
       }
-      if (all.length === 0) return 'No Tiiny jobs in this conversation. Long runs start one automatically.'
-      return all.map(formatTiinyJob).join('\n\n')
+      return {
+        text: all.length === 0 ? 'No Tiiny jobs in this conversation. Long runs start one automatically.' : all.map(formatTiinyJob).join('\n\n'),
+        jobId: wanted,
+        job: null,
+        jobs: all.map(shape),
+      }
     },
   }))
 
@@ -3788,13 +3894,47 @@ export function apply(ctx, config = {}) {
         svg_path: { type: 'string', description: 'Path to an .svg file.' },
         tracks: {
           type: 'array',
-          description: 'Keyframe tracks: [{id, easing?, keys: [{t: 0..1, x?, y?, rotate?, scale?, opacity?}]}]. t is normalized time.',
-          items: { type: 'object' },
+          description: 'One track per animated element. Transforms are additive and pivot on the element centre.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['id', 'keys'],
+            properties: {
+              id: { type: 'string', description: 'The id attribute of the element to animate, as authored in the SVG.' },
+              easing: { type: 'string', enum: ['linear', 'ease-in', 'ease-out', 'ease-in-out'], description: 'Interpolation between keys (default linear).' },
+              keys: {
+                type: 'array',
+                description: 'Keyframes in any order; they are sorted by t. Give each key the properties that change at that point.',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['t'],
+                  properties: {
+                    t: { type: 'number', description: 'Normalized time, 0 at the start and 1 at the end of the animation.' },
+                    x: { type: 'number', description: 'Horizontal translate in user units (default 0).' },
+                    y: { type: 'number', description: 'Vertical translate in user units (default 0).' },
+                    rotate: { type: 'number', description: 'Rotation in degrees about the element centre (default 0).' },
+                    scale: { type: 'number', description: 'Scale multiplier about the element centre (default 1).' },
+                    opacity: { type: 'number', description: 'Opacity 0-1 (default 1).' },
+                  },
+                },
+              },
+            },
+          },
         },
         draw: {
           type: 'array',
-          description: 'Stroke draw-on: [{id, from?: 0..1, to?: 0..1}] reveals the stroke over that time window.',
-          items: { type: 'object' },
+          description: 'Stroke draw-on: reveal a stroked path over part of the timeline.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['id'],
+            properties: {
+              id: { type: 'string', description: 'The id attribute of the element whose stroke is revealed.' },
+              from: { type: 'number', description: 'Normalized time the reveal starts (default 0).' },
+              to: { type: 'number', description: 'Normalized time the reveal ends (default 1).' },
+            },
+          },
         },
         duration: { type: 'number', description: 'Seconds (default 3).' },
         fps: { type: 'integer', description: 'Preview frame rate (default 24).' },
@@ -3927,8 +4067,18 @@ export function apply(ctx, config = {}) {
       parameters: params({
         clips: {
           type: 'array',
-          description: 'Ordered clips: [{path, duration?, trim_start?, ken_burns?}]. Images hold for duration (default 3s); videos use their length unless duration/trim given.',
-          items: { type: 'object' },
+          description: 'Ordered timeline. Images hold for their duration; videos play from trim_start unless a duration is given.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['path'],
+            properties: {
+              path: { type: 'string', description: 'Image, SVG, or video file, relative to the working directory.' },
+              duration: { type: 'number', description: 'Seconds this clip occupies. Images default to 3; videos default to their remaining length after trim_start.' },
+              trim_start: { type: 'number', description: 'Seconds into a video to start from (default 0).' },
+              ken_burns: { type: 'boolean', description: 'On a still, slowly push in instead of holding static (default false).' },
+            },
+          },
         },
         audio_path: { type: 'string', description: 'Optional audio track muxed under the video (trimmed to video length).' },
         subtitles_path: { type: 'string', description: 'Optional .srt/.ass subtitles burned into the video.' },

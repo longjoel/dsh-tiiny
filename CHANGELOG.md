@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-11
+
+### Changed
+
+- **`media_svg_animate.tracks`, `.draw` and `media_assemble.clips` are properly
+  typed** instead of `{type:'object'}` with the shape sketched in prose. Each
+  item now declares its fields, which are optional, which is required, the unit
+  (user units, degrees, seconds, 0-1) and `additionalProperties: false`. The
+  `easing` enum is exactly the four easings the engine implements.
+- **`tiiny_status` and `tiiny_jobs` return structured fields as well as text.**
+  `tiiny_status` reports `npuUsed`/`npuFree`/`npuTotal`, the loaded models with
+  their NPU share, the serving instances with ports, pending loads, and CPU/RAM
+  percentages, so a caller can branch on free NPU instead of parsing prose.
+  `tiiny_jobs` reports each job's `id`, `status`, `progress`, `percent`,
+  `result` and `elapsedSec`. Both keep their readable text in a `text` field and
+  render it exactly as before.
+
 ## [0.17.5] - 2026-12-11
 
 ### Fixed
