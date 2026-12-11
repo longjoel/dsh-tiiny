@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Models card groups by state — **Running** (serving requests), **Loaded in memory**
+  (held on the NPU, not serving), and **Installed** (on disk) — each most recently
+  used first. The installed list shows the top 5 with **Show all N installed**, and
+  each row shows when the model last ran.
+
 ## [0.13.0] - 2026-12-10
 
 ### Added
