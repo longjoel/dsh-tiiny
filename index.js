@@ -1315,15 +1315,38 @@ function speechModes(meta) {
 async function speechInstances(config, signal) {
   const running = await api(config, '/api/v1/models/running', { signal })
   const list = Array.isArray(running?.instances?.running) ? running.instances.running : []
+  // The catalogue is the authored source of a model's voice capabilities; a
+  // running record can carry `supported: null` even when the catalogue names the
+  // mode (Voice Design, Custom Voice, …).
+  const catalog = await settle(api(config, '/api/v1/models/', { signal }))
+    .then((r) => (r.ok && Array.isArray(r.value?.data) ? r.value.data : []))
+  const catalogById = new Map(catalog.map((m) => [m.model_id ?? m.id, m]))
   const rows = []
   for (const instance of list) {
     if (!instance?.port || instance.status !== 'running') continue
+    // Reach the instance's own config two ways, because which one works varies
+    // by model and firmware: the instance port directly, or the model's virtual
+    // host on the management port (which requires the device token). A port that
+    // refuses the connection while the vhost answers is not a missing model.
     let configuration = null
-    try {
-      configuration = await call(config, '/v1/models', { port: instance.port, auth: false, signal, timeoutMs: 8000 })
-    } catch { /* a model that does not answer is simply not usable */ }
-    if (!configuration) continue
-    const supported = instance.supported ?? []
+    configuration = await settle(call(config, '/v1/models', { port: instance.port, auth: false, signal, timeoutMs: 8000 }))
+      .then((r) => (r.ok ? r.value : null))
+    if (!configuration) {
+      // The virtual host on the management port reaches the *service*, which can
+      // answer with the hub catalogue ({object,data}) rather than the instance's
+      // own config. Only accept a body that carries instance config, otherwise
+      // the caller would see a model with no capabilities.
+      const viaVhost = await settle(call(config, '/v1/models', { port: 80, host: `servicep${instance.port}.api.tiiny`, signal, timeoutMs: 8000 }))
+        .then((r) => (r.ok ? r.value : null))
+      if (viaVhost && typeof viaVhost === 'object' && (viaVhost.model_config || viaVhost.capabilities)) configuration = viaVhost
+    }
+    // A model that is running but whose own endpoint is unreachable from here is
+    // still a model. Build the row from the device's record so the caller sees
+    // it (and can be told why it failed) instead of "nothing is running".
+    const unreachable = !configuration || typeof configuration !== 'object'
+    if (unreachable) configuration = {}
+    const catalogEntry = catalogById.get(instance.model_id) ?? {}
+    const supported = (instance.supported && instance.supported.length ? instance.supported : catalogEntry.supported) ?? []
     const modelConfig = configuration.model_config ?? {}
     // A device can run several variants of one model id (design, clone, preset)
     // under the same catalog entry, so capability comes from the instance's own
@@ -1332,7 +1355,12 @@ async function speechInstances(config, signal) {
     const nativeType = String(modelConfig.type ?? '')
     const has = (capability) => runtime.includes(capability)
     let modes = []
-    if (nativeType === 'voice_design' || has('voice_design')) modes = ['design']
+    if (!nativeType && runtime.length === 0) {
+      // No instance config reachable: use what the device's catalogue says about
+      // this model, so an unreachable port degrades to the catalog's labels
+      // rather than to "no voice control".
+      modes = speechModes({ supported })
+    } else if (nativeType === 'voice_design' || has('voice_design')) modes = ['design']
     else if (nativeType === 'voice_clone' || has('voice_clone')) modes = ['clone']
     else if (nativeType === 'custom_voice' || has('custom_voice')) modes = ['custom_voice']
     else if (has('instruct') || modelConfig.support_instruct) modes = ['instruct']
@@ -1432,10 +1460,13 @@ function audioExtension(mediaType) {
 async function speechTargets(config, instance) {
   // With no instance this is the hub, which renders a described voice without
   // any model being loaded.
-  const targets = instance?.port
-    ? [{ label: `port ${instance.port}`, port: instance.port, host: `servicep${instance.port}.api.tiiny` }]
-    : []
-  targets.push({ label: 'hub', host: 'openai.api.tiiny' })
+  // Order matters. The hub works for chat and speech (and for voice design: it
+  // synthesizes from `instructions` with a loaded design model), while an
+  // instance port may refuse connections from the caller's network path. Try
+  // the hub first and fall back to the instance, so transport reachability no
+  // longer decides whether speech works.
+  const targets = [{ label: 'hub', host: 'openai.api.tiiny' }]
+  if (instance?.port) targets.push({ label: `port ${instance.port}`, port: instance.port, host: `servicep${instance.port}.api.tiiny` })
   return targets
 }
 
@@ -1462,7 +1493,9 @@ async function speechCall(config, instance, body, { signal } = {}) {
       failures.push(`${target.label}: ${message.slice(0, 200)}`)
       // Only a routing/shape rejection is worth another address; a real
       // synthesis failure must surface.
-      if (/\((404|405|502|503)\)|not found|not loaded|not supported by this host/i.test(message)) continue
+      const routing = /\((404|405|502|503)\)|not found|not loaded|not supported by this host/i.test(message)
+      const transport = /ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ECONNRESET|timed out|Cannot reach/i.test(message)
+      if (routing || transport) continue
       throw error
     }
     if (!Buffer.isBuffer(response)) {

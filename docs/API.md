@@ -110,6 +110,14 @@ different:
 | 3D | `Tencent/Hunyuan3d-2.1` | **staged tasks**: `POST /v1/tasks` (multipart: `stage`, `params`, `input_refs`, file) → poll `/v1/tasks/<id>` → `GET /v1/tasks/<id>/artifacts/<aid>` |
 | ASR | `Qwen/Qwen3-ASR-1.7B` | `/v1/audio/transcriptions` (OpenAI Whisper shape) |
 
+**Speech must go through the hub, not the instance port.** On 0.1.62 the voice
+design instance refused connections on its own port while the same request
+succeeded through the hub with an explicit `model`. Serve speech from the hub;
+treat the instance port as a fallback.
+
+**The hub IS the right first choice for speech.** Reasoning from the image case
+(where the hub 500s) to speech gets this backwards.
+
 **Instance ports are not always reachable from every network path.** Through
 USB-C in our environment, ports above the management port accepted TCP but never
 answered HTTP, while the management port on `:80` worked. If an instance port

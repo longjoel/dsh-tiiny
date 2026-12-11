@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.2] - 2026-12-11
+
+### Fixed
+
+Voice design did not work on a device where the speech instance's port is
+unreachable from the caller, which is the normal case here. Three separate
+faults, each found by running the path end to end rather than reasoning about it:
+
+- **Instance discovery dropped reachable models.** Discovery queried each
+  instance's own port with no auth and treated a failure as "not running". It
+  now also tries the model's virtual host on the management port, accepts only a
+  body that actually carries instance config (the hub answers with its catalogue
+  instead), and keeps a running model in the list even when its endpoint cannot
+  be reached.
+- **Voice modes came from the wrong record.** A running instance reports
+  `supported: null` while the catalogue entry names the mode (`Voice Design`).
+  Modes now come from the catalogue, falling back to the instance record.
+- **Speech preferred the instance port over the hub.** The hub serves voice
+  design correctly (`instructions` + a loaded design model); the instance port
+  refuses connections from this network path. The hub is tried first, the
+  instance second, and a transport failure now falls through instead of aborting.
+
+Verified end to end against the device: design producing a saved voice
+(24 kHz mono), the saved voice reusable by name, and a one-off audition. Presets
+still need a preset-capable model loaded, which is reported clearly.
+
 ## [0.17.1] - 2026-12-11
 
 ### Fixed
