@@ -538,6 +538,11 @@ Or from the repository once published: `dsh plugin --profile web add github:<own
 After installing, reload the web page so the **Tiiny** Settings section and the
 conversation tool views register.
 
+Coding against the device directly? [docs/API.md](docs/API.md) maps the three
+Tiiny APIs (management, hub, per-model instance ports), which modality works on
+which, and the traps — including that image generation returns 500 through the
+hub on firmware 0.1.62.
+
 Runtime requirements: DSH 0.2.x, the Tiiny CLI at `~/.local/tiiny` (for Wi-Fi
 and download operations), and `ffmpeg`/`ffprobe` on the host for audio duration
 and reference preparation. The vector/motion tools additionally need `potrace`,

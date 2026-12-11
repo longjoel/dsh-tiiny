@@ -1,6 +1,6 @@
 {
   "name": "dsh-tiiny",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "description": "Manage a Tiiny Pocket device from DeepSeek Harness: status, models, image/3D/voice generation, and a Settings panel.",
   "type": "module",
   "main": "index.js",
@@ -15,7 +15,8 @@
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",
-    "LICENSE"
+    "LICENSE",
+    "docs/API.md"
   ],
   "engines": {
     "dsh": ">=0.2.0 <0.3.0"

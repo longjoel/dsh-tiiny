@@ -1,0 +1,143 @@
+# The Tiiny API, from a client's point of view
+
+If you have only coded against text models, a Tiiny Pocket looks confusing at
+first: the same box speaks **three different APIs**, and only one of them is
+uniform. This document maps all three, says which one to use for what, and
+records what has actually been verified on a device rather than what the
+marketing or the schema suggests.
+
+Everything here was tested against a Tiiny Pocket running service version
+**0.1.62** (firmware `v1.1.3.9-20261123.181725`). Dates are when it was checked.
+
+---
+
+## The three layers
+
+```
+                       ┌──────────────────────────────────────────┐
+   your client ───────►│ 1. Management API   :80  /api/v1/...     │  uniform
+                       │    model lifecycle, storage, upgrade     │  for every
+                       └──────────────────────────────────────────┘  model type
+                       ┌──────────────────────────────────────────┐
+                       │ 2. Hub API   :80  Host: openai.api.tiiny │  one OpenAI
+                       │    /v1/chat, /v1/audio, /v1/images        │  facade
+                       └──────────────────────────────────────────┘
+                       ┌──────────────────────────────────────────┐
+                       │ 3. Instance ports   :9085, :9092, ...    │  one server
+                       │    each running model's own protocol     │  per model
+                       └──────────────────────────────────────────┘
+```
+
+### 1. Management API — uniform
+
+Every model, whatever its type, is lifecycled the same way. This is the one
+surface you can write once.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/models/` | installed models (id, type, size, `status`, `supported`) |
+| `GET` | `/api/v1/models/online_models` | the store catalogue |
+| `GET` | `/api/v1/models/running` | running + pending + each instance's `port` |
+| `GET` | `/api/v1/models/npu/status` | `npu_used`, `npu_available`, per-model `npu_usage` |
+| `POST` | `/api/v1/models/<id>/start` | load a downloaded model (async) |
+| `POST` | `/api/v1/models/<id>/stop` | unload it |
+| `POST` | `/api/v1/models/unload_all` | unload everything |
+| `GET` | `/api/v1/models/storage` | per-model disk breakdown |
+
+Notes that cost us time:
+
+- `start` is **asynchronous**. It returns `{"message": "start loading …"}` and the
+  model appears as `pending`, then `running` with a port. Poll `/models/running`.
+- A model record's `status` is `downloaded` or `running` — **not** "downloaded but
+  not usable". Twelve installed models all report `downloaded`.
+- Several **variants can share one catalogue id** (voice design, voice clone,
+  preset). The variant is distinguishable only by the `supported` list or the
+  instance's own `/v1/models`, not by the id.
+- `storage` reports weights and runtime (container) overhead separately. On this
+  device weights dominate: ~212 GiB of 216 GiB.
+
+### 2. Hub API — a facade that only covers part of the surface
+
+Route requests to the management port with `Host: openai.api.tiiny`. The hub
+lists what is running and tries to present each one as an OpenAI endpoint.
+
+`GET /v1/models` (hub) returns the running models with `capabilities`
+(`main`, `image`, `voice`, …), `type`, `supports_tts`, and
+`openai_compatible_models` aliases.
+
+**Verified status by modality (2026-12-11, 0.1.62):**
+
+| Modality | Hub endpoint | Status |
+| --- | --- | --- |
+| Chat / text + image | `/v1/chat/completions` | ✅ works (`200`) |
+| Speech, presets | `/v1/audio/speech` | ✅ works for a loaded preset model |
+| Speech, voice design | `/v1/audio/speech` + `instructions` | ✅ works when a design model is loaded; needs explicit `model` |
+| Speech, voice clone | `/v1/audio/speech` + a reference clip | ❌ firmware rejects reference audio (`Unsupported speaker` / `custom_voice is not supported`) |
+| Image generation | `/v1/images/generations` | ❌ `500 internal_error` even with a loaded, listed model and a valid prompt |
+| Image edit | `/v1/images/edits` | ⚠️ exists and validates input (`at least one image is required`) but generation through the hub was not completed |
+| 3D (Hunyuan3D) | — | not exposed on the hub; use the instance port (staged tasks) |
+| ASR | `/v1/audio/transcriptions` | not exercised by this plugin |
+
+**Rules the hub enforces, learned the hard way:**
+
+- The hub serves **only loaded models**. Any other id answers
+  `404 "«id» is not loaded."`.
+- It requires an explicit `model` field (`400 "model field is required"`).
+- It accepts the **catalogue id** (`Viggle/Qwen-Image-2.1-viggle-turbo`).
+  An instance port, by contrast, wants that instance's **runtime id** from its
+  own `/v1/models` (`model_config.id`).
+- It does not route image generation correctly on this firmware. Practical
+  consequence: **do not build image support on the hub** — go to the instance.
+
+### 3. Instance ports — one server per model
+
+Each running model listens on its own port. The protocols are genuinely
+different:
+
+| Runtime family | Example | Request shape |
+| --- | --- | --- |
+| llama.cpp-family chat | `orcarouter/Qwen4-35B-A3B-Uncensored` | OpenAI chat; qwen templates return `reasoning_content` separately — a small `max_tokens` yields **empty `content`** |
+| Speech | `Supertone/supertonic-3` | `{ model, input, voice, instructions?, speed?, response_format? }` → raw audio bytes + `X-Audio-Format` |
+| Image | `Tongyi-MAI/Z-Image-Turbo` | `/v1/images/generations`; sizes are model-documented (Z-Image 512×512 native, Qwen-Image 2048×2048 recommended) |
+| 3D | `Tencent/Hunyuan3d-2.1` | **staged tasks**: `POST /v1/tasks` (multipart: `stage`, `params`, `input_refs`, file) → poll `/v1/tasks/<id>` → `GET /v1/tasks/<id>/artifacts/<aid>` |
+| ASR | `Qwen/Qwen3-ASR-1.7B` | `/v1/audio/transcriptions` (OpenAI Whisper shape) |
+
+**Instance ports are not always reachable from every network path.** Through
+USB-C in our environment, ports above the management port accepted TCP but never
+answered HTTP, while the management port on `:80` worked. If an instance port
+times out where `/api/v1/...` succeeds, the management API is fine and the
+instance is not reachable from where you are, not broken.
+
+---
+
+## Which layer should you use?
+
+1. **Lifecycle** (load, unload, list, status): management API. Always.
+2. **Chat**: the hub. It is the one endpoint that behaves like a normal OpenAI
+   server for text and image input.
+3. **Speech**: the hub, with an explicit `model` naming a **loaded** TTS model.
+   Do not expect reference-clip cloning on this firmware.
+4. **Image**: the image model's **instance port**. The hub returns 500.
+5. **3D**: the instance port's task API. Nothing else exposes it.
+6. **Anything else**: read the instance's `/v1/models` for its own
+   `model_config` (`type`, `support_instruct`, `support_speed`, `max_speakers`)
+   before writing a request. That document is the per-model contract.
+
+## What each modality needs from you
+
+| Modality | Needs a loaded model | Model-specific fields to read first |
+| --- | --- | --- |
+| Chat | yes | `reasoning` (needs token budget), image input if `Image-Text-to-Text` |
+| Speech | yes | `supported` (`Voice Design` / `Custom Voice` / `Voice Clone`), `support_speed` |
+| Image | yes | document's recommended `size`, `supported` (`Image Editing`) |
+| 3D | yes | staged task names: `shape` → `texture` → `export` |
+| ASR | yes | audio format accepted |
+
+## Mistakes we made, so you do not have to
+
+- Treating the hub as complete. It is not; images 500 and cloning is absent.
+- Assuming a model id identifies a variant. In the Qwen3-TTS family it does not.
+- Reading a model's `status` as "usable". It means downloaded.
+- Sending a small `max_tokens` to a reasoning chat model and concluding the model
+  was broken — it was still thinking.
+- Assuming all instance ports answer from every network path.
