@@ -99,6 +99,7 @@ reveals it. The route is served only on the DSH web server's loopback listener.
 | **Tiiny models** | One sortable grid of every installed model — state (running / in memory / installed), type, size, NPU, last used, port — with Load, Unload, two-step Delete, Prune flagged, Unload all, import, transfer and firmware status. | [models-grid](docs/images/models-grid.png) |
 | **Tiiny voice** | Voice studio: describe, save, and reuse voices. | [voice-studio-provider](docs/images/voice-studio-provider.png) |
 | **Tiiny connection** | Access and keys, and the model provider route. | [access-and-keys](docs/images/access-and-keys.png) |
+| **Tiiny defaults** | Defaults the tools use when a value is omitted: image size per model, 3D quality and pre-processing, speech format and speed. | — |
 
 | Card | What it covers | Screenshot |
 | --- | --- | --- |
@@ -493,6 +494,25 @@ profile patch when needed:
 ```
 
 Environment fallbacks: `TIINY_DEVICE_ADDRESS`, `TIINY_AUTH_KEY`.
+Tool defaults are editable in **Settings → Tiiny defaults**, which writes this
+same plugin config through the DSH config editor (no restart). For reference, the
+config shape is:
+
+```yaml
+- id: tiiny
+  name: dsh-tiiny
+  config:
+    imageDefaults:            # per image model; omitted = the model's own default
+      Viggle/Qwen-Image-2.1-viggle-turbo: 2048x2048
+      Tongyi-MAI/Z-Image-Turbo: 512x512
+    threeD:
+      quality: balance        # fast | balance | quality
+      preprocess: true
+    speech:
+      format: wav             # wav | mp3 | flac | ogg
+      speed: null             # null = the model's natural pace
+```
+
 Saved voices live in the session workspace's `tiiny-voices/` folder by default.
 Set `voicesDir` in the plugin config (or `TIINY_VOICES_DIR`) to share one
 library across conversations, for example a user-wide `~/.local/tiiny/voices`.

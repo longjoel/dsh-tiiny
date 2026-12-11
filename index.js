@@ -1932,7 +1932,10 @@ async function runSpeechTool(child, exec, config, { request, args, kind, label, 
   if (!request) {
     throw new Error('Choose a voice: reference_path (clone a clip), voice=<name> (saved voice), preset (built-in voice), instructions (style on a preset), or use tiiny_speech_design (describe a new voice).')
   }
-  const { format, speed } = validateSpeechArgs(args)
+  const { format, speed } = validateSpeechArgs({
+    format: args.format ?? (config.speech && config.speech.format) ?? 'wav',
+    speed: args.speed ?? (config.speech && config.speech.speed),
+  })
   const force = args.force === true
   // Saved voices live with the caller's workspace; a headless caller uses the
   // configured store or the working directory (see voiceDirFor).
@@ -2803,7 +2806,7 @@ function formatRunning(running) {
 }
 
 /** Test-only introspection of the job mirror, ETA formatter, and image pre-passes. */
-export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext, cleanupAudit }
+export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext, cleanupAudit, imageModelSummary }
 
 /** Speech tool registration, exported so a test can run it against a real job registry. */
 export const __jobTesting = { registerSpeechTools, registerSpeechRunTool, startTiinyJob }
@@ -3054,6 +3057,31 @@ function pollDownload(kind, subject, onProgress, isStopped = () => false) {
   void tick()
   return () => { stop = true }
 }
+/**
+ * Image models with the resolution each one recommends in its own description.
+ * The device documents these per model (Qwen-Image: 2048x2048 recommended,
+ * Z-Image: 512x512 native), so the default size is a device fact, not a guess.
+ */
+async function imageModelSummary(config) {
+  const installed = (await api(config, '/api/v1/models/').catch(() => ({ data: [] })))?.data ?? []
+  return installed
+    .filter((m) => m.type === 'Text-to-Image')
+    .map((m) => {
+      const desc = String(m.desc ?? '')
+      const recommended = /(\d{3,4}x\d{3,4}) is the recommended resolution/i.exec(desc)?.[1]
+        ?? /(\d{3,4}x\d{3,4}) is the fastest, native resolution/i.exec(desc)?.[1]
+        ?? null
+      const verified = (desc.match(/verified to work well[^.]*/i)?.[0] ?? '').match(/\d{3,4}x\d{3,4}/g) ?? []
+      return {
+        model: m.model_id,
+        name: m.display_name ?? m.name ?? m.model_id,
+        recommended,
+        verified: [...new Set(verified)].slice(0, 12),
+        canEdit: (m.supported ?? []).includes('Image Editing'),
+      }
+    })
+}
+
 /**
  * Read-only storage audit. Reports what a prune would touch: models useless on
  * this firmware, superseded duplicates, and what has not run in a long time —
@@ -3337,7 +3365,14 @@ export function apply(ctx, config = {}) {
         const size = args.size === undefined ? undefined : String(args.size).trim()
         if (size !== undefined && !/^\d{2,5}x\d{2,5}$/.test(size)) throw new Error('size must look like 1024x1024.')
         const model = args.model ? String(args.model).trim() : null
-        const makeBody = (selected) => ({ model: selected, prompt, n: 1, ...(size === undefined ? {} : { size }) })
+        // Effective size: explicit argument, else the configured per-model
+        // default, else the model's own recommended resolution. Auto mode picks
+        // the default of whichever model ends up generating.
+        const defaultFor = (selected) => (config.imageDefaults && config.imageDefaults[selected]) || null
+        const makeBody = (selected) => {
+          const effective = size ?? defaultFor(selected)
+          return { model: selected, prompt, n: 1, ...(effective === null || effective === undefined ? {} : { size: effective }) }
+        }
         if (args.background !== false) {
           const jobId = startTiinyJob(child, exec, {
             kind: 'image',
@@ -3464,7 +3499,9 @@ export function apply(ctx, config = {}) {
         const rawPath = String(args.image_path ?? '').trim()
         if (!rawPath) throw new Error('image_path is required.')
         if (!exec.agent) throw new Error('The Tiiny image tools require an agent session.')
-        const quality = args.quality === undefined ? undefined : String(args.quality)
+        const quality = args.quality === undefined
+          ? (config.threeD && config.threeD.quality) || undefined
+          : String(args.quality)
         if (quality !== undefined && !['fast', 'balance', 'quality'].includes(quality)) {
           throw new Error('quality must be fast, balance, or quality.')
         }
@@ -3491,7 +3528,7 @@ export function apply(ctx, config = {}) {
             quality,
             signal,
             onProgress,
-            preprocess: args.preprocess !== false,
+            preprocess: args.preprocess !== false && !(config.threeD && config.threeD.preprocess === false),
           })
           mkdirSync(dirname(target), { recursive: true })
           writeFileSync(target, result.bytes)
@@ -3502,7 +3539,7 @@ export function apply(ctx, config = {}) {
         if (args.background === false) {
           const result = await runImageTo3D(config, {
             image: source, mediaType, name: basename(sourcePath), quality, signal: exec.signal,
-            preprocess: args.preprocess !== false,
+            preprocess: args.preprocess !== false && !(config.threeD && config.threeD.preprocess === false),
           })
           mkdirSync(dirname(target), { recursive: true })
           writeFileSync(target, result.bytes)
@@ -3970,6 +4007,14 @@ export function apply(ctx, config = {}) {
             const [tasks, firmware] = await Promise.all([deviceDownloadTasks(), firmwareState(config)])
             return send(200, { ...tasks, firmware })
           }
+          if (req.method === 'GET' && route === '/defaults') {
+            return send(200, {
+              imageDefaults: config.imageDefaults ?? {},
+              threeD: { quality: config.threeD?.quality ?? 'balance', preprocess: config.threeD?.preprocess !== false },
+              speech: { format: config.speech?.format ?? 'wav', speed: config.speech?.speed ?? null },
+              imageModels: await imageModelSummary(config),
+            })
+          }
           if (req.method === 'GET' && route === '/cleanup') {
             return send(200, await cleanupAudit(config))
           }
@@ -4063,6 +4108,32 @@ export function apply(ctx, config = {}) {
               },
             })
             return send(200, { jobId })
+          }
+          if (route === '/defaults') {
+            // Persist through the config editor so the profile keeps the rest of
+            // the file and the change applies without a restart. The entries are
+            // the live config objects this plugin was loaded with.
+            const save = {}
+            save.imageDefaults = body.imageDefaults && typeof body.imageDefaults === 'object' ? body.imageDefaults : (config.imageDefaults ?? {})
+            save.threeD = body.threeD && typeof body.threeD === 'object'
+              ? { quality: body.threeD.quality ?? 'balance', preprocess: body.threeD.preprocess !== false }
+              : { quality: config.threeD?.quality ?? 'balance', preprocess: config.threeD?.preprocess !== false }
+            save.speech = body.speech && typeof body.speech === 'object'
+              ? { format: body.speech.format ?? 'wav', speed: body.speech.speed ?? null }
+              : { format: config.speech?.format ?? 'wav', speed: config.speech?.speed ?? null }
+            const entry = ctx.fiber?.entry
+            const editor = ctx.get('configEditor')
+            if (!entry || !editor) {
+              return send(501, { error: 'This profile cannot save plugin configuration (no config editor for this entry).' })
+            }
+            try {
+              // Reads the row's complete config, applies our fields, validates,
+              // writes the profile patch, and reconciles it live.
+              await editor.edit(entry, (current) => ({ ...current, imageDefaults: save.imageDefaults, threeD: save.threeD, speech: save.speech }))
+            } catch (error) {
+              return send(409, { error: String(error?.message ?? error) })
+            }
+            return send(200, { saved: true, defaults: { imageDefaults: save.imageDefaults, threeD: save.threeD, speech: save.speech } })
           }
           if (route === '/prune') {
             // Pruning deletes models. Without an explicit confirmed list it is a

@@ -45,6 +45,12 @@ const dataArg = flag('data')
 if (dataArg === 'live') {
   const host = await import(new URL('../index.js', import.meta.url).href)
   payload = await host.__testing.cleanupAudit({})
+  globalThis.__defaults = {
+    imageDefaults: {},
+    threeD: { quality: 'balance', preprocess: true },
+    speech: { format: 'wav', speed: null },
+    imageModels: await host.__testing.imageModelSummary({}),
+  }
   downloads = { ok: true, tasks: [], firmware: { cli: { installed: true }, device: { current: '0.1.62', available: '0.1.62', updateAvailable: false, phase: 'SUCCESS' } } }
 } else if (dataArg && existsSync(dataArg)) {
   payload = JSON.parse(readFileSync(dataArg, 'utf8'))
@@ -55,7 +61,10 @@ if (dataArg === 'live') {
 // accepts it as a prop.
 globalThis.setInterval = () => 0
 globalThis.fetch = async (url) => {
-  const body = String(url).includes('/cleanup') ? payload ?? {} : { ok: true, tasks: [], firmware: { cli: { installed: false }, device: null } }
+  const u = String(url)
+  const body = u.includes('/cleanup') ? payload ?? {}
+    : u.includes('/defaults') ? globalThis.__defaults ?? {}
+    : { ok: true, tasks: [], firmware: { cli: { installed: false }, device: null } }
   return { ok: true, status: 200, text: async () => JSON.stringify(body) }
 }
 

@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-11
+
+### Added
+
+- **Tiiny defaults** settings section. The tools now read plugin configuration
+  for values the agent leaves out:
+  - **Image size, per model.** The device documents a recommended resolution per
+    image model (Qwen-Image 2048x2048, Z-Image 512x512 native); the section lists
+    each installed model's recommendation and the sizes it verifies, and stores a
+    default per model. Auto and explicit `size` still win.
+  - **Image to 3D**: default quality tier and whether to pre-process the input.
+  - **Speech**: default audio format and speed.
+- `GET /tiiny/api/defaults` and `POST /tiiny/api/defaults`. Saves go through the
+  DSH config editor on this plugin's own loader entry, so the profile keeps its
+  other rows and the change applies without a restart.
+
 ## [0.15.1] - 2026-12-11
 
 ### Fixed
