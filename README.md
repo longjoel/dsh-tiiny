@@ -67,8 +67,11 @@ models were unloaded to make room.
 ## Web UI
 
 
-The package ships a client bundle (`dsh.client` + `./client`) that adds a
-**Tiiny** section to the Settings modal:
+The package ships a client bundle (`dsh.client` + `./client`) that adds four
+**Tiiny** sections to the Settings modal (`Tiiny`, `Tiiny models`,
+`Tiiny voice`, `Tiiny connection`) — each its own nav row, sharing one device
+header with lock state and Refresh:
+
 
 - live NPU allocation, NPU compute, NPU RAM, SOC, and RAM metrics;
 - loaded-model status with unload controls;
@@ -89,6 +92,13 @@ plugin, so the browser never receives the device credential until it explicitly
 reveals it. The route is served only on the DSH web server's loopback listener.
 
 ### What each section shows
+
+| Section | Cards | Screenshot |
+| --- | --- | --- |
+| **Tiiny** | Device status and hardware health, connection details and service hostnames. | [service-endpoints](docs/images/service-endpoints.png) |
+| **Tiiny models** | Running / loaded / installed models, and storage maintenance (delete, prune, import, firmware status). | [models](docs/images/models.png) |
+| **Tiiny voice** | Voice studio: describe, save, and reuse voices. | [voice-studio-provider](docs/images/voice-studio-provider.png) |
+| **Tiiny connection** | Access and keys, and the model provider route. | [access-and-keys](docs/images/access-and-keys.png) |
 
 | Card | What it covers | Screenshot |
 | --- | --- | --- |

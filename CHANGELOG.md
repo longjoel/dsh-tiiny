@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-11
+
+### Changed
+
+- **Settings → Tiiny is split into four sections** instead of one long page:
+  **Tiiny** (status and endpoints), **Tiiny models** (running/loaded/installed
+  and storage maintenance), **Tiiny voice** (the voice studio), and
+  **Tiiny connection** (access, credentials, and the provider route). Each gets
+  its own nav row after Agent presets, and all share one page shell, so the
+  device header, lock state, Refresh and action feedback stay consistent.
+
+### Fixed
+
+- The Settings page no longer runs one oversized scroll column; each section
+  loads only its own cards.
+
 ## [0.13.3] - 2026-12-11
 
 ### Added
