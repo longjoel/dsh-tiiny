@@ -1867,7 +1867,7 @@ const SPEECH_ARGS = {
   format: { type: 'string', enum: ['wav', 'mp3', 'flac', 'ogg'], description: 'Audio file format (default wav).' },
   speed: { type: 'number', description: 'Playback speed multiplier (0.5-2.0). Supertonic honors it; the Qwen3 TTS runtimes accept it but ignore it, and the result notes say so.' },
   save_path: { type: 'string', description: 'Where to save the audio. Omit for tiiny-voices/ under the session working directory.' },
-  background: { type: 'boolean', description: 'Run as a background job and return immediately (default true); the job announces the saved path when it completes. Pass false to wait for the file in this result.' },
+  background: { type: 'boolean', description: 'Default true: start a harness background job and return its id at once, then collect it with tiiny_jobs <id> or the completion notice. A first call that must load a speech model can take minutes, so keep the default unless the model is already running. Pass false only for an already-running model: then this call waits and returns the file in the result.' },
   force: { type: 'boolean', description: 'The Tiiny is shared: a speech model is only loaded when the NPU is otherwise idle (a running one is used as-is), so another agent\'s models are not evicted. Set force: true to load a speech model anyway and evict the current models (they are reported).' },
 }
 
@@ -2796,11 +2796,14 @@ function params(properties = {}, required = []) {
   return { type: 'object', additionalProperties: false, properties, required }
 }
 
-function textTool({ name: toolName, description, parameters, execute }) {
+function textTool({ name: toolName, description, parameters, execute, timeoutMs }) {
   return {
     name: toolName,
     description,
     parameters,
+    // A tool that may wait on the device declares its own deadline; dropping it
+    // here silently hands the call to the harness default instead.
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
     output: {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: value }],
@@ -2904,6 +2907,7 @@ async function conversationVoiceLibrary(child, exec, config) {
 function registerSpeechTools(child, config) {
   child.tools.register({
     name: 'tiiny_speech_design',
+      timeoutMs: 300000,
     description: 'Speak text in a voice described in plain words (voice design): the Tiiny synthesizes a voice from gender, age, timbre, pitch, pace, accent, emotion and delivery. '
       + 'Pass name whenever the user may want the voice again: it is saved to the voice library and reused later with tiiny_speech voice=<name> (the design model re-renders the same voice from the stored description). '
       + 'Omit name only for a one-off audition. Needs a running voice-design model; on a shared device one is loaded only when the NPU is otherwise idle. Returns the saved audio path, duration and audio format; runs in the background by default.',
@@ -2925,6 +2929,7 @@ function registerSpeechTools(child, config) {
 
   child.tools.register({
     name: 'tiiny_speech',
+      timeoutMs: 300000,
     description: 'Speak text on the Tiiny in a voice you choose: a saved voice by name (voice=<name>, from tiiny_speech_design), a preset the model ships (preset, see tiiny_speech_voices), or a style instruction on a preset (instructions). '
       + 'For a brand-new voice described in words, use tiiny_speech_design (it saves the voice by name), then reuse that name here. '
       + 'The Tiiny is shared: presets need a speech model loaded, and one is only loaded automatically when no other model is (pass force: true to evict). '
@@ -2986,6 +2991,7 @@ function registerSpeechTools(child, config) {
 function registerSpeechRunTool(tools, child, config) {
   tools.register({
     name: 'tiiny_speech_run',
+      timeoutMs: 300000,
     description: 'Speak text on the Tiiny without a conversation: run headless speech with the same voices as tiiny_speech (a saved voice by name, a preset, or a described voice). '
       + 'Runs as a Tiiny background job, registered in the harness job registry, and its completion notice carries the saved audio path (background: false waits and returns it). '
       + 'Use it for announcements, narration you will attach to a file, or a spoken version of something you produced. '
@@ -3312,6 +3318,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(textTool({
     name: 'tiiny_load',
+    timeoutMs: 1800000,
     description: 'Load a downloaded Tiiny model into NPU memory. Loading runs asynchronously; use tiiny_status to watch progress.',
     parameters: params({ model: { type: 'string', description: 'Model id, for example Qwen/Qwen3.6-35B-A3B.' } }, ['model']),
     async execute(args) {
@@ -3401,8 +3408,9 @@ export function apply(ctx, config = {}) {
   ctx.inject(['attachments', 'workingDirectory'], (child) => {
     child.tools.register({
       name: 'tiiny_image_generate',
+      timeoutMs: 900000,
       description: 'Generate an image on the Tiiny Pocket NPU (for example with Z-Image-Turbo or Qwen-Image). '
-        + 'Returns the saved file path and, on image-capable model routes, the image itself. '
+        + 'Returns a job id, then the saved path and (on image-capable routes) the image itself; collect the result with tiiny_jobs <id>. '
         + 'Omit model to auto-select a loaded image model; a needed model is loaded automatically, which may unload other models on the device. '
         + 'Runs in the background by default and posts the finished image to the conversation. '
         + 'Use tiiny_image_edit to modify an existing image instead.',
@@ -3411,7 +3419,7 @@ export function apply(ctx, config = {}) {
         model: { type: 'string', description: 'Device image model id (see tiiny_models). Omit to auto-select.' },
         size: { type: 'string', description: 'Output size as WIDTHxHEIGHT, e.g. 1024x1024. Omit for the model default.' },
         save_path: { type: 'string', description: 'Where to save the image, absolute or relative to the session working directory. Omit for tiiny-images/ under the working directory.' },
-        background: { type: 'boolean', description: 'Run in the background and return immediately (default true). The finished image is posted to the conversation automatically; pass false to wait and get it in this tool result.' },
+        background: { type: 'boolean', description: 'Default true: start a harness background job and return its id at once; the finished image is posted to the conversation and the completion notice carries the path. Generating takes minutes when the image model is not loaded, so keep the default unless you know it is running. Pass false only for an already-loaded model to wait in this call.' },
       }, ['prompt']),
       output: {
         schema: imageResultSchema(),
@@ -3453,6 +3461,7 @@ export function apply(ctx, config = {}) {
 
     child.tools.register({
       name: 'tiiny_image_edit',
+      timeoutMs: 900000,
       description: 'Modify an existing image on the Tiiny Pocket NPU using an edit-capable image model (for example Qwen-Image-2.1). '
         + 'Give the source image file path and an instruction prompt; returns the saved edited image path and, on image-capable model routes, the image itself. '
         + 'Z-Image-Turbo cannot edit. Omit model to auto-select an edit-capable model; a needed model is loaded automatically. '
@@ -3462,7 +3471,7 @@ export function apply(ctx, config = {}) {
         prompt: { type: 'string', description: 'How to modify the image, e.g. "make the sky sunset orange".' },
         model: { type: 'string', description: 'Device edit-capable image model id. Omit to auto-select.' },
         save_path: { type: 'string', description: 'Where to save the edited image. Omit for tiiny-images/ under the working directory.' },
-        background: { type: 'boolean', description: 'Run in the background and return immediately (default true). The finished image is posted to the conversation automatically; pass false to wait and get it in this tool result.' },
+        background: { type: 'boolean', description: 'Default true: start a harness background job and return its id at once; the finished image is posted to the conversation and the completion notice carries the path. Generating takes minutes when the image model is not loaded, so keep the default unless you know it is running. Pass false only for an already-loaded model to wait in this call.' },
       }, ['image_path', 'prompt']),
       output: {
         schema: imageResultSchema(),
@@ -3510,15 +3519,16 @@ export function apply(ctx, config = {}) {
 
     child.tools.register({
       name: 'tiiny_image_to_3d',
+      timeoutMs: 2700000,
       description: 'Turn an image into a textured 3D mesh (GLB) on the Tiiny Pocket using Hunyuan3D-2.1. '
-        + 'Runs the device pipeline shape → texture → export; takes several minutes. '
+        + 'Runs the device pipeline shape → texture → export; it loads the model first and takes several minutes, so it returns a job id. Collect it with tiiny_jobs <id>. '
         + 'Saves the painted .glb under tiiny-3d/ in the session working directory (or save_path) and returns its path. '
         + 'The mesh is a file artifact, not an inline image; tell the user where it is and what it contains.',
       parameters: params({
         image_path: { type: 'string', description: 'Source image (PNG/JPEG/WebP/GIF), absolute or relative to the session working directory. A clean single subject on a plain background works best.' },
         save_path: { type: 'string', description: 'Where to save the .glb, absolute or relative to the working directory. Omit for tiiny-3d/ under the working directory.' },
         quality: { type: 'string', enum: ['fast', 'balance', 'quality'], description: 'Inference and asset quality tier. Omit for the device default (balance).' },
-        background: { type: 'boolean', description: 'Run as a background job and return immediately (default true). Progress and ETA appear in the conversation and the session Jobs list; note the saved path when it finishes.' },
+        background: { type: 'boolean', description: 'Default true: start a harness background job and return its id at once. The pipeline loads the model first and runs for several minutes, so this is the only practical mode for a first run; progress and ETA appear in the conversation and the Jobs list, and the completion notice carries the saved path.' },
         preprocess: { type: 'boolean', description: 'Normalize contrast and isolate the subject before the 3D stages (default true). Turn off only when the input is already a clean, isolated cutout.' },
       }, ['image_path']),
       output: {

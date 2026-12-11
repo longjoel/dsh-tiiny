@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.5] - 2026-12-11
+
+### Fixed
+
+- **Tools that wait on the device declared no deadline, so a foreground call
+  that had to load a model was killed by the harness timeout** — the model kept
+  generating while the call had already failed. `tiiny_image_generate`,
+  `tiiny_image_edit`, `tiiny_image_to_3d`, `tiiny_speech`, `tiiny_speech_design`,
+  `tiiny_speech_run` and `tiiny_load` now declare their own `timeoutMs`
+  (5–45 minutes depending on the work).
+- `textTool()` dropped `timeoutMs`, so a tool that declared one never reached the
+  harness. It is now passed through.
+
+### Changed
+
+- The `background` parameter now says *why* the default matters: a first call
+  that must load a model can take minutes, so keep the default and collect the
+  result with `tiiny_jobs <id>`; `background: false` is for an already-loaded
+  model. The image and 3D descriptions state that they return a job id.
+
 ## [0.17.4] - 2026-12-11
 
 ### Fixed
