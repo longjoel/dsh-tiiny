@@ -96,7 +96,7 @@ reveals it. The route is served only on the DSH web server's loopback listener.
 | Section | Cards | Screenshot |
 | --- | --- | --- |
 | **Tiiny** | Device status and hardware health, connection details and service hostnames. | [service-endpoints](docs/images/service-endpoints.png) |
-| **Tiiny models** | Running / loaded / installed models, and storage maintenance (delete, prune, import, firmware status). | [models](docs/images/models.png) |
+| **Tiiny models** | One sortable grid of every installed model — state (running / in memory / installed), type, size, NPU, last used, port — with Load, Unload, two-step Delete, Prune flagged, Unload all, import, transfer and firmware status. | (screenshot pending) |
 | **Tiiny voice** | Voice studio: describe, save, and reuse voices. | [voice-studio-provider](docs/images/voice-studio-provider.png) |
 | **Tiiny connection** | Access and keys, and the model provider route. | [access-and-keys](docs/images/access-and-keys.png) |
 
@@ -110,7 +110,8 @@ reveals it. The route is served only on the DSH web server's loopback listener.
 
 ### Models at a glance
 
-![Models card grouped into Running, Loaded in memory, and Installed](docs/images/models.png)
+**Tiiny models** is a single data grid: one row per installed model, sortable
+by any column, with a state filter (All / On disk only / In use / Flagged).
 
 A model can be *installed* without being *loaded*, and *loaded* without *serving* — this card makes that distinction visible:
 

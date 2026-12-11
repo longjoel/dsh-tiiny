@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-11
+
+### Changed
+
+- **The models and storage cards are one grid.** A single table on
+  **Tiiny models** lists every installed model with its state (running, in
+  memory, installed), type, size, NPU share, last use and port. Click any
+  column header to sort — by size to find what fills the disk, by last use to
+  find dead weight. A filter selects All / On disk only / In use / Flagged.
+- Per-row **Load**, **Unload** and two-step **Delete**; **Prune flagged** and
+  **Unload all** sit in the toolbar with transfer and firmware status.
+- The cleanup audit now reports `servingState`, `npuPercent`, `port`,
+  `lastUsed`, `params` and `input` per model for the grid.
+
 ## [0.14.0] - 2026-12-11
 
 ### Changed

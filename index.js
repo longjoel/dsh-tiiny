@@ -3060,11 +3060,14 @@ function pollDownload(kind, subject, onProgress, isStopped = () => false) {
  * never auto-deleting, and never proposing a model that holds the NPU.
  */
 async function cleanupAudit(config) {
-  const [storage, installed, state] = await Promise.all([
+  const [storage, installed, state, running] = await Promise.all([
     settle(api(config, '/api/v1/models/storage')),
     api(config, '/api/v1/models/').catch(() => ({ data: [] })),
-    deviceModelState(config).catch(() => ({ runningIds: [], pendingIds: [] })),
+    deviceModelState(config).catch(() => ({ runningIds: [], pendingIds: [], instances: [], npu: null })),
+    settle(api(config, '/api/v1/models/running')),
   ])
+  const instances = new Map((running.ok ? running.value?.instances?.running ?? [] : []).map((i) => [i.model_id, i]))
+  const npuById = new Map(((state.npu?.models) ?? []).map((m) => [m.model_id, m]))
   const byId = new Map((installed?.data ?? []).map((m) => [m.model_id, m]))
   const overhead = new Map()
   const weights = new Map()
@@ -3087,7 +3090,25 @@ async function cleanupAudit(config) {
     const cloneOnly = (meta.supported ?? []).some((x) => /voice clone/i.test(x))
       && !(meta.supported ?? []).some((x) => /voice design|custom voice|multi-speaker/i.test(x))
     if (cloneOnly && meta.type === 'Text-to-Speech') reasons.push('voice cloning is unsupported by this firmware')
-    rows.push({ model, type: meta.type, sizeBytes: size, downloaded: meta.downloaded_time ?? null, inUse, reasons })
+    const instance = instances.get(model) ?? null
+    const npuEntry = npuById.get(model) ?? null
+    // One state per row: serving, held in memory without serving, or on disk.
+    const servingState = instance ? 'running' : npuEntry ? 'loaded' : 'installed'
+    rows.push({
+      model,
+      name: meta.display_name ?? meta.name ?? model.split('/').pop(),
+      type: meta.type,
+      sizeBytes: size,
+      downloaded: meta.downloaded_time ?? null,
+      inUse,
+      servingState,
+      npuPercent: npuEntry?.npu_usage ?? instance?.npu_usage ?? null,
+      port: instance?.port ?? null,
+      lastUsed: instance?.last_inference_time ?? instance?.use_time ?? meta.downloaded_time ?? null,
+      params: meta.params ?? null,
+      input: meta.input ?? null,
+      reasons,
+    })
   }
   // No "superseded" guess: two models that share a name family are not
   // necessarily interchangeable (Qwen3-ASR and Qwen3-Embedding share a stem),
