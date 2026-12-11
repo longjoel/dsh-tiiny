@@ -42,9 +42,30 @@ Honest status, since a device firmware sets the ceiling:
   ignore it.
 - ⚠️ `0.x` while the API settles. See [CHANGELOG.md](CHANGELOG.md).
 
-## Web UI
+### Troubleshooting
+
+**`run_code` fails: "command .../bin/node is not an executable file".** The
+harness resolved its Node binary at startup; a Homebrew upgrade (`brew upgrade
+node`) moves the Cellar path and leaves the old one gone, so every `run_code`
+call fails with the retired path. It is not a file-sandbox or permissions
+problem — `danger-full-access` does not change it, and the Tiiny tools keep
+working because they do not use that worker. Restart the harness from a shell
+where `which node` resolves:
+
+```sh
+hash -r && which node           # should be .../Cellar/node/<current version>/bin/node
+dsh web                         # or however you launch the harness
+```
+
+Check whether the launch shell itself is stale: `type dsh node`.
+
+**A model won't load.** The NPU is shared. Check what is running on the Models
+card in Settings → Tiiny, or with `tiiny_status`; the plugin will not evict
+another agent's model without `force: true` on speech. Image tools report which
+models were unloaded to make room.
 
 ## Web UI
+
 
 The package ships a client bundle (`dsh.client` + `./client`) that adds a
 **Tiiny** section to the Settings modal:

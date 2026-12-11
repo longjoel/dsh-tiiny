@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.2] - 2026-12-11
+
+### Added
+
+- Image tools append the device state to a failure — what holds the NPU, what is
+  serving, and the next step — so an agent does not have to guess why a model
+  would not load.
+
+### Changed
+
+- `tiiny_speech_run` tells callers to check `tiiny_status` first on a shared
+  device.
+
+### Documentation
+
+- Troubleshooting section covering the `run_code` "node is not an executable
+  file" failure after a Homebrew Node upgrade, and how to restart the harness.
+
 ## [0.13.1] - 2026-12-10
 
 ### Changed

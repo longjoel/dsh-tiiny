@@ -748,9 +748,9 @@ async function runImageOperation(config, { edit = false, model = null, signal, m
   } else {
     candidates = await imageModelCandidates(config, { edit })
     if (candidates.length === 0) {
-      throw new Error(edit
+      throw new Error(`${edit
         ? 'No image-editing model is downloaded on the device. Install one (for example Qwen/Qwen-Image-2.1) from Settings → Tiiny.'
-        : 'No image model is downloaded on the device. Install one from Settings → Tiiny.')
+        : 'No image model is downloaded on the device. Install one from Settings → Tiiny.'}${await deviceContext(config)}`)
     }
   }
 
@@ -793,7 +793,37 @@ async function runImageOperation(config, { edit = false, model = null, signal, m
     }
   }
   await restoreChatModel(config, exec)
-  throw new Error(`Image ${edit ? 'edit' : 'generation'} failed. ${failures.join(' | ')}`)
+  throw new Error(`Image ${edit ? 'edit' : 'generation'} failed. ${failures.join(' | ')}${await deviceContext(config)}`)
+}
+
+/**
+ * What the device is doing right now, appended to a failure so the next step is
+ * obvious without a second round trip: which models hold the NPU, whether the
+ * Tiiny itself answers, and whether a speech model is serving.
+ */
+async function deviceContext(config, signal) {
+  const parts = []
+  const [npu, running, speech, reachable] = await Promise.all([
+    settle(api(config, '/api/v1/models/npu/status')),
+    settle(api(config, '/api/v1/models/running')),
+    settle(speechInstances(config, signal)),
+    settle(api(config, '/api/v1/models/', { signal, timeoutMs: 8000 })),
+  ])
+  if (!reachable.ok) {
+    parts.push(`The Tiiny management API did not answer: ${String(reachable.error).slice(0, 160)}. Check the device is powered and reachable (USB-C or Wi-Fi), then retry.`)
+    return ` ${parts.join(' ')}`
+  }
+  const held = npu.ok ? (npu.value?.models ?? []) : []
+  if (npu.ok) {
+    const free = npu.value?.npu_available
+    parts.push(`NPU ${npu.value?.npu_used ?? '?'}/${npu.value?.npu_total ?? '?'} used${free != null ? ` (${free} free)` : ''}.`)
+  }
+  if (held.length) parts.push(`In memory: ${held.map((m) => `${m.model_id} (${m.npu_usage ?? '?'}% NPU, ${m.status})`).join(', ')}.`)
+  const serving = running.ok ? (running.value?.instances?.running ?? []).map((i) => i.model_id) : []
+  if (running.ok) parts.push(serving.length ? `Serving: ${serving.join(', ')}.` : 'Nothing is serving.')
+  if (speech.ok && speech.value.length) parts.push(`Speech running: ${speech.value.map((m) => `${m.id} (${m.modes.join('/')})`).join(', ')}.`)
+  parts.push('Room can be made with tiiny_unload (or unload in Settings → Tiiny), then retry; the plugin will not evict another agent\'s model by itself.')
+  return ` ${parts.join(' ')}`
 }
 
 /** Whether the calling conversation's model route can view image results. */
@@ -2773,7 +2803,7 @@ function formatRunning(running) {
 }
 
 /** Test-only introspection of the job mirror, ETA formatter, and image pre-passes. */
-export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput }
+export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext }
 
 /** Speech tool registration, exported so a test can run it against a real job registry. */
 export const __jobTesting = { registerSpeechTools, registerSpeechRunTool, startTiinyJob }
@@ -2896,7 +2926,8 @@ function registerSpeechRunTool(tools, child, config) {
     name: 'tiiny_speech_run',
     description: 'Speak text on the Tiiny without a conversation: run headless speech with the same voices as tiiny_speech (a saved voice by name, a preset, or a described voice). '
       + 'Runs as a Tiiny background job, registered in the harness job registry, and its completion notice carries the saved audio path (background: false waits and returns it). '
-      + 'Use it for announcements, narration you will attach to a file, or a spoken version of something you produced.',
+      + 'Use it for announcements, narration you will attach to a file, or a spoken version of something you produced. '
+      + 'Check tiiny_status / tiiny_models view=running first: on a busy shared device, speech uses what is already loaded and refuses to evict other models unless force is set.',
     parameters: params({
       text: { type: 'string', description: 'What to speak.' },
       voice: { type: 'string', description: 'Saved voice name (from tiiny_speech_design).' },
