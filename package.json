@@ -1,6 +1,6 @@
 {
   "name": "dsh-tiiny",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Manage a Tiiny Pocket device from DeepSeek Harness: status, models, image/3D/voice generation, and a Settings panel.",
   "type": "module",
   "main": "index.js",
@@ -65,7 +65,9 @@
   "scripts": {
     "lint": "node --check index.js && node --check lib/client.js",
     "test": "node --test",
+    "routes": "node test/routes.mjs",
     "drift": "node test/drift-check.mjs",
-    "drift:offline": "node test/drift-check.mjs --offline"
+    "drift:offline": "node test/drift-check.mjs --offline",
+    "check": "npm run lint && npm run routes && npm run drift:offline"
   }
 }

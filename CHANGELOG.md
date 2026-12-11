@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.1] - 2026-12-11
+
+### Fixed
+
+- **`GET /defaults` answered 405** because the POST-only guard sat above the
+  route, so a GET fell through to it. Every POST route (`/defaults`,
+  `/download`, `/import`, `/remove`, `/prune`, `/upgrade`, `/speak`) now lives
+  after the body read, in one block.
+- A 405 now reports the method and the resolved route instead of a bare code.
+- `/download` requires its confirmation before it calls the device's catalogue,
+  so an unconfirmed request is a cheap 428 rather than a confusing "not in the
+  store".
+- `/defaults` merges into the config the editor hands back, so the row's other
+  fields survive a save.
+
+### Added
+
+- **`npm run routes`** — a route smoke test over every `/tiiny/api` endpoint:
+  the method it needs, one it should reject, whether it reads its body, and
+  whether destructive routes are confirmation-gated. `npm run check` runs lint,
+  routes, and the offline drift check, and CI runs the same.
+- `/summary` reports the plugin version under `plugin.version`.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

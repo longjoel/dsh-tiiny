@@ -6,18 +6,22 @@ on:
   pull_request:
 
 jobs:
-  lint-and-shape-check:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Syntax check both bundles
+      # Syntax of both bundles.
+      - name: Lint
         run: npm run lint
-      # No device in CI, so this asserts the request shapes the plugin sends
-      # (hub vs instance model ids, image endpoint, 3D staged tasks) rather than
-      # live firmware behaviour. The live check is `npm run drift` on a machine
-      # with a Tiiny attached.
-      - name: Request-shape drift check (offline)
+      # Every /tiiny/api route with its method and one it should reject. This
+      # catches the class of bug that shipped three times: a route declared
+      # after the POST guard, or before the body is read.
+      - name: Route smoke test
+        run: npm run routes
+      # Request shapes only — no device in CI. Live firmware behaviour is
+      # `npm run drift` on a machine with a Tiiny attached.
+      - name: Request-shape drift check
         run: npm run drift:offline

@@ -551,6 +551,9 @@ and reference preparation. The vector/motion tools additionally need `potrace`,
 ## Contributing
 
 - Node 20+; no build step. `npm run lint` syntax-checks both bundles.
+- `npm run check` runs everything CI runs: bundle syntax, the route smoke test
+  (`test/routes.mjs` — every endpoint with the method it needs and one it should
+  reject), and the offline shape check.
 - **After a firmware update**, run `npm run drift`. It re-checks the behaviour
   recorded in `test/drift-baseline.json` against the device and prints which
   claims changed; update `docs/API.md` and the baseline to match. CI runs the

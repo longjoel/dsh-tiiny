@@ -26,6 +26,14 @@ export const inject = ['tools', 'credentials']
 
 const TIINY_CONFIG = join(homedir(), '.local', 'tiiny', 'config.json')
 const TIINY_BIN = join(homedir(), '.local', 'tiiny', 'bin', 'tiiny')
+/** This package's version, reported by /summary so a stale tab can notice it. */
+const PLUGIN_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version ?? null
+  } catch {
+    return null
+  }
+})()
 const DSH_ENV = join(homedir(), '.config', 'tiiny', 'dsh.env')
 
 /** Service hostnames the device routes by HTTP Host header. */
@@ -318,6 +326,7 @@ async function buildSummary(ctx, config) {
   ])
   const wifiValue = wifi.ok ? wifi.value : null
   return {
+    plugin: { version: PLUGIN_VERSION },
     device: {
       name: scan.ok ? scan.value?.name ?? null : null,
       id: scan.ok ? scan.value?.id ?? null : null,
@@ -2806,7 +2815,7 @@ function formatRunning(running) {
 }
 
 /** Test-only introspection of the job mirror, ETA formatter, and image pre-passes. */
-export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext, cleanupAudit, imageModelSummary }
+export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext, cleanupAudit, imageModelSummary, PLUGIN_VERSION }
 
 /** Speech tool registration, exported so a test can run it against a real job registry. */
 export const __jobTesting = { registerSpeechTools, registerSpeechRunTool, startTiinyJob }
@@ -4035,16 +4044,57 @@ export function apply(ctx, config = {}) {
             }
             return send(200, { jobs })
           }
-          if (req.method !== 'POST') return send(405, { error: 'method_not_allowed' })
+          if (req.method !== 'POST') {
+            // Say which method was used and which route was resolved; a bare
+            // 405 leaves the caller guessing whether the path or the method is wrong.
+            return send(405, { error: 'method_not_allowed', method: req.method, route, hint: 'This endpoint accepts POST only.' })
+          }
           const body = await readBody()
+          if (route === '/defaults') {
+            // Persist through the config editor so the profile keeps the rest of
+            // the file and the change applies without a restart. The entries are
+            // the live config objects this plugin was loaded with.
+            const entry = ctx.fiber?.entry
+            const editor = ctx.get('configEditor')
+            if (!entry || !editor) {
+              return send(501, { error: 'This profile cannot save plugin configuration (no config editor for this entry).' })
+            }
+            let saved = null
+            try {
+              // The editor hands us the row's complete current config; merge only
+              // our fields, leave the rest (device address, voices dir) untouched.
+              await editor.edit(entry, (current) => {
+                saved = {
+                  ...current,
+                  imageDefaults: body.imageDefaults && typeof body.imageDefaults === 'object'
+                    ? body.imageDefaults
+                    : (current.imageDefaults ?? {}),
+                  threeD: body.threeD && typeof body.threeD === 'object'
+                    ? { quality: body.threeD.quality ?? 'balance', preprocess: body.threeD.preprocess !== false }
+                    : (current.threeD ?? { quality: 'balance', preprocess: true }),
+                  speech: body.speech && typeof body.speech === 'object'
+                    ? { format: body.speech.format ?? 'wav', speed: body.speech.speed ?? null }
+                    : (current.speech ?? { format: 'wav', speed: null }),
+                }
+                return saved
+              })
+            } catch (error) {
+              return send(409, { error: String(error?.message ?? error) })
+            }
+            return send(200, { saved: true, defaults: { imageDefaults: saved?.imageDefaults ?? {}, threeD: saved?.threeD ?? null, speech: saved?.speech ?? null } })
+          }
           if (route === '/download') {
             const model = String(body.model ?? '').trim()
             if (!model) return send(400, { error: 'model is required' })
+            // Confirmation first: it needs no device call, so an unconfirmed
+            // request costs nothing and cannot be mistaken for a bad id.
+            if (body.confirm !== model) {
+              return send(428, { error: `Confirm by sending confirm: "${model}"`, confirmWith: model, model })
+            }
             const online = await settle(api(config, '/api/v1/models/online_models'))
             if (online.ok && Array.isArray(online.value) && !online.value.some((m) => (m.fullname ?? m.name) === model || m.model_id === model)) {
               return send(400, { error: `${model} is not in the device's model store; check the id.` })
             }
-            if (!body.confirm) return send(428, { error: `Confirm by sending confirm: "${model}"`, confirmWith: model })
             const jobId = startSettingsJob(ctx, {
               kind: 'download',
               label: `Download ${model}`,
@@ -4108,32 +4158,6 @@ export function apply(ctx, config = {}) {
               },
             })
             return send(200, { jobId })
-          }
-          if (route === '/defaults') {
-            // Persist through the config editor so the profile keeps the rest of
-            // the file and the change applies without a restart. The entries are
-            // the live config objects this plugin was loaded with.
-            const save = {}
-            save.imageDefaults = body.imageDefaults && typeof body.imageDefaults === 'object' ? body.imageDefaults : (config.imageDefaults ?? {})
-            save.threeD = body.threeD && typeof body.threeD === 'object'
-              ? { quality: body.threeD.quality ?? 'balance', preprocess: body.threeD.preprocess !== false }
-              : { quality: config.threeD?.quality ?? 'balance', preprocess: config.threeD?.preprocess !== false }
-            save.speech = body.speech && typeof body.speech === 'object'
-              ? { format: body.speech.format ?? 'wav', speed: body.speech.speed ?? null }
-              : { format: config.speech?.format ?? 'wav', speed: config.speech?.speed ?? null }
-            const entry = ctx.fiber?.entry
-            const editor = ctx.get('configEditor')
-            if (!entry || !editor) {
-              return send(501, { error: 'This profile cannot save plugin configuration (no config editor for this entry).' })
-            }
-            try {
-              // Reads the row's complete config, applies our fields, validates,
-              // writes the profile patch, and reconciles it live.
-              await editor.edit(entry, (current) => ({ ...current, imageDefaults: save.imageDefaults, threeD: save.threeD, speech: save.speech }))
-            } catch (error) {
-              return send(409, { error: String(error?.message ?? error) })
-            }
-            return send(200, { saved: true, defaults: { imageDefaults: save.imageDefaults, threeD: save.threeD, speech: save.speech } })
           }
           if (route === '/prune') {
             // Pruning deletes models. Without an explicit confirmed list it is a
@@ -4203,6 +4227,23 @@ export function apply(ctx, config = {}) {
             })
             return send(200, { jobId })
           }
+          if (route === '/speak') {
+            // Settings → Tiiny voice studio: speak (and optionally save) a
+            // described voice synchronously. There is no agent session here, so
+            // the audio lands in a host folder served by /files.
+            const text = String(body.text ?? '').trim()
+            if (!text) return send(400, { error: 'text is required' })
+            const request = resolveVoiceRequest(body, config.voicesDir ?? null)
+            if (!request) return send(400, { error: 'Describe the voice (describe) or name a saved voice (voice).' })
+            const result = await runSpeechTool(ctx, { agent: null }, config, {
+              request: { ...request, text },
+              args: { ...body, background: false },
+              kind: 'speech',
+              label: `Voice: ${text.slice(0, 60)}`,
+              hostDir: join(voiceDirFor(config.voicesDir ?? null), 'renders'),
+            })
+            return send(200, result)
+          }
           if (route === '/load') {
             const model = String(body.model ?? '').trim()
             if (!model) return send(400, { error: 'model is required' })
@@ -4247,23 +4288,6 @@ export function apply(ctx, config = {}) {
             } catch { /* a stale registry id is not fatal */ }
             entry.cancel()
             return send(200, { ok: true, registryStopped })
-          }
-          if (route === '/speak') {
-            // Settings → Tiiny voice studio: speak (and optionally save) a
-            // described voice synchronously. There is no agent session here, so
-            // the audio lands in a host folder served by /files.
-            const text = String(body.text ?? '').trim()
-            if (!text) return send(400, { error: 'text is required' })
-            const request = resolveVoiceRequest(body, config.voicesDir ?? null)
-            if (!request) return send(400, { error: 'Describe the voice (describe) or name a saved voice (voice).' })
-            const result = await runSpeechTool(ctx, { agent: null }, config, {
-              request: { ...request, text },
-              args: { ...body, background: false },
-              kind: 'speech',
-              label: `Voice: ${text.slice(0, 60)}`,
-              hostDir: join(voiceDirFor(config.voicesDir ?? null), 'renders'),
-            })
-            return send(200, result)
           }
           if (route === '/ensure') {
             const model = String(body.model ?? '').trim()
