@@ -1,10 +1,48 @@
 # dsh-tiiny
 
-DeepSeek Harness tools and a Settings page for managing a Tiiny Pocket device.
+**Eighteen agent tools for a Tiiny Pocket, wired into DeepSeek Harness.**
+Describe a voice and keep it. Generate and edit images on the NPU. Turn a
+picture into a 3D model. Build a video from stills, SVG, or keyframes. All of it
+runs on the device: no API keys, no per-token bill.
 
-Speech (described and saved voices), image generation and editing, image-to-3D,
-and host-side vector/motion tools. See [CHANGELOG.md](CHANGELOG.md) for what is
-new and [License](#license) for terms.
+This is a plugin, not a standalone app: it gives [DeepSeek Harness](https://github.com/deepseek-ai)
+the tools and a Settings page to drive one Tiiny Pocket device — models,
+images, 3D, speech, and host-side media — from a conversation.
+
+```sh
+dsh plugin --profile web add github:longjoel/dsh-tiiny
+```
+
+| | |
+| --- | --- |
+| **Speech** | `tiiny_speech_design` (describe a voice, save it by name), `tiiny_speech` (replay it, or a preset), `tiiny_speech_voices`, and `tiiny_speech_run` for headless use |
+| **Images** | `tiiny_image_generate`, `tiiny_image_edit` on the device's image models |
+| **3D** | `tiiny_image_to_3d`: Hunyuan3D shape → texture → painted GLB |
+| **Device** | `tiiny_status`, `tiiny_models`, `tiiny_load`, `tiiny_unload`, `tiiny_wifi`, `tiiny_jobs` |
+| **Media** | `media_trace`, `media_svg_render`, `media_svg_animate`, `media_keyframes`, `media_assemble` on the host |
+
+Long jobs register with the harness job registry, so they show up in the Jobs
+list with stop and completion notices. Because the Tiiny is a shared device,
+speech never evicts a model another agent loaded.
+
+![Models card grouped into Running, Loaded in memory, and Installed](docs/images/models.png)
+
+### What works, and what doesn't
+
+Honest status, since a device firmware sets the ceiling:
+
+- ✅ Voice design from a description, saved and reused by name; presets.
+- ✅ Image generation and editing, image-to-3D, video assembly, vectorization.
+- ✅ Described voices need a **running** voice-design model; the Settings Models
+  card shows what is running, loaded, or installed.
+- ❌ **Voice cloning from a reference clip** — this firmware only takes a speaker
+  name, so the plugin refuses a clip request with an explanation instead of
+  speaking it in the wrong voice.
+- ⚠️ **Speed** is honored only by Supertonic; the Qwen3 TTS runtimes accept and
+  ignore it.
+- ⚠️ `0.x` while the API settles. See [CHANGELOG.md](CHANGELOG.md).
+
+## Web UI
 
 ## Web UI
 
