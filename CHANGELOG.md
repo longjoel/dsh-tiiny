@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.3] - 2026-12-11
+
+### Added
+
+- `scripts/e2e/`: a short (~3 min) and a long (30–90 min, overnight-safe)
+  scripted end-to-end test for an empty workspace, plus `assert.sh`, which
+  verifies the run objectively — artifact existence, media durations and
+  dimensions, GLB magic bytes, that refusals actually refused, that a tool's job
+  id resolves, and that the NPU returns to its baseline. It never prompts, so it
+  is safe unattended, and it exits non-zero on any failure.
+
 ## [0.17.2] - 2026-12-11
 
 ### Fixed

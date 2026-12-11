@@ -551,6 +551,12 @@ and reference preparation. The vector/motion tools additionally need `potrace`,
 ## Contributing
 
 - Node 20+; no build step. `npm run lint` syntax-checks both bundles.
+- **End-to-end tests** live in [`scripts/e2e/`](scripts/e2e/README.md): a
+  ~3 minute script (`short.md`) for every change and a 30–90 minute one
+  (`long.md`) for overnight runs. Both end with
+  `scripts/e2e/assert.sh <workspace>`, which checks files, durations, dimensions,
+  GLB magic bytes, refusal behaviour and NPU restoration directly rather than
+  trusting the agent's own verdict.
 - `npm run check` runs everything CI runs: bundle syntax, the route smoke test
   (`test/routes.mjs` — every endpoint with the method it needs and one it should
   reject), and the offline shape check.
