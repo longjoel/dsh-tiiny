@@ -14,3 +14,7 @@ tiiny-media/
 node_modules/
 *.log
 .DS_Store
+node_modules/
+.npm-cache/
+.rt/
+*.html

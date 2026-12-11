@@ -3114,7 +3114,7 @@ async function cleanupAudit(config) {
   // necessarily interchangeable (Qwen3-ASR and Qwen3-Embedding share a stem),
   // and a wrong guess here puts a working model on a delete list.
   for (const row of rows) {
-    row.reason = row.reasons.join('; ') || null
+    row.reason = row.reasons.length ? row.reasons.join('; ') : null
   }
   const suggested = rows.filter((r) => !r.inUse && r.reasons.length > 0)
   return {

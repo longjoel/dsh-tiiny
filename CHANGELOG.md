@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] - 2026-12-11
+
+### Fixed
+
+- **The grid rendered as a broken two-column layout.** The table's class reused
+  `.tiiny-grid`, the existing metric-grid rule
+  (`display:grid; grid-template-columns`), so the browser laid the `<table>` out
+  as a CSS grid and the header no longer lined up with the rows. The table now
+  uses `.tiiny-table`.
+- A model flagged state used a truthiness check, so an empty reason string read
+  as flagged. One `isFlagged()` helper now gates the count, the filter and the
+  row marker, and the audit emits `null` instead of an empty string.
+
+### Added
+
+- `test/render-client.mjs`: renders any client component with real React
+  (`react` + `react-dom/server`) from live device data or a JSON fixture, and
+  screenshots it when a headless Chromium is available. Not published.
+
 ## [0.15.0] - 2026-12-11
 
 ### Changed

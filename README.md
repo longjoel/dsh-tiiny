@@ -25,7 +25,7 @@ Long jobs register with the harness job registry, so they show up in the Jobs
 list with stop and completion notices. Because the Tiiny is a shared device,
 speech never evicts a model another agent loaded.
 
-![Models card grouped into Running, Loaded in memory, and Installed](docs/images/models.png)
+![Models and storage grid](docs/images/models-grid.png)
 
 ### What works, and what doesn't
 
@@ -96,22 +96,25 @@ reveals it. The route is served only on the DSH web server's loopback listener.
 | Section | Cards | Screenshot |
 | --- | --- | --- |
 | **Tiiny** | Device status and hardware health, connection details and service hostnames. | [service-endpoints](docs/images/service-endpoints.png) |
-| **Tiiny models** | One sortable grid of every installed model — state (running / in memory / installed), type, size, NPU, last used, port — with Load, Unload, two-step Delete, Prune flagged, Unload all, import, transfer and firmware status. | (screenshot pending) |
+| **Tiiny models** | One sortable grid of every installed model — state (running / in memory / installed), type, size, NPU, last used, port — with Load, Unload, two-step Delete, Prune flagged, Unload all, import, transfer and firmware status. | [models-grid](docs/images/models-grid.png) |
 | **Tiiny voice** | Voice studio: describe, save, and reuse voices. | [voice-studio-provider](docs/images/voice-studio-provider.png) |
 | **Tiiny connection** | Access and keys, and the model provider route. | [access-and-keys](docs/images/access-and-keys.png) |
 
 | Card | What it covers | Screenshot |
 | --- | --- | --- |
 | **Access and keys** | Device unlock state, account, the device auth key (masked here), and whether the harness provider key is stored. | [access-and-keys](docs/images/access-and-keys.png) |
-| **Models** | `Running` (serving requests), `Loaded in memory` (on the NPU, not serving), and `Installed` (on disk), each most recently used first. Installed is capped at five with **Show all N installed**. | [models](docs/images/models.png) |
+| **Models** | The merged models-and-storage grid: one sortable row per installed model with its state. | [models-grid](docs/images/models-grid.png) |
 | **Voice studio** | Describe a voice, name it, speak a line, and keep it. Saved voices appear as chips above the form. | [voice-studio-provider](docs/images/voice-studio-provider.png) |
 | **Model provider** | The DSH route (`tiiny`) that points at the device's OpenAI-compatible API, its current model, and the stored credential. | [voice-studio-provider](docs/images/voice-studio-provider.png) |
 | **Connection and endpoints** | Device name, ID, firmware, Wi-Fi signal, IP addresses, and the virtual service hostnames (`openai.api.tiiny`, `auth.api.tiiny`, …). | [service-endpoints](docs/images/service-endpoints.png) |
 
 ### Models at a glance
 
+![Models and storage grid: sortable columns for model, type, state, size, NPU and last use](docs/images/models-grid.png)
+
 **Tiiny models** is a single data grid: one row per installed model, sortable
 by any column, with a state filter (All / On disk only / In use / Flagged).
+Click **Size** to see what fills the disk, **Last used** to find dead weight.
 
 A model can be *installed* without being *loaded*, and *loaded* without *serving* — this card makes that distinction visible:
 
@@ -523,6 +526,10 @@ and reference preparation. The vector/motion tools additionally need `potrace`,
 ## Contributing
 
 - Node 20+; no build step. `npm run lint` syntax-checks both bundles.
+- UI changes: `npm i --no-save react@18.3.1 react-dom@18.3.1` then
+  `node test/render-client.mjs ModelGrid --data live --shot out.png` renders a
+  component with real React and, when a headless Chromium is present, writes a
+  screenshot. `test/` is not published (`files` excludes it).
 - `index.js` is the Host plugin (tools plus the `/tiiny/api/*` routes the client
   calls); `lib/client.js` is the browser bundle registered through `dsh.client`.
 - Keep behavior verified against a real device before documenting it. The
