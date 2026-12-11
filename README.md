@@ -1,0 +1,409 @@
+# dsh-tiiny
+
+DeepSeek Harness tools and a Settings page for managing a Tiiny Pocket device.
+
+Speech (described and saved voices), image generation and editing, image-to-3D,
+and host-side vector/motion tools. See [CHANGELOG.md](CHANGELOG.md) for what is
+new and [License](#license) for terms.
+
+## Web UI
+
+The package ships a client bundle (`dsh.client` + `./client`) that adds a
+**Tiiny** section to the Settings modal:
+
+- live NPU allocation, NPU compute, NPU RAM, SOC, and RAM metrics;
+- loaded-model status with unload controls;
+- installed-model list with load/unload and unload-all;
+- device identity, firmware, Wi-Fi state, IP addresses, and the device's
+  virtual service hostnames;
+- lock state, account sign-in, main-password unlock, and reveal/copy controls
+  for the device auth key and `TIINY_API_KEY`;
+- the DSH model-provider route, its live model, base URL, and credential state,
+  with a one-click **Save device key** action;
+- an extension strip inside the **Models → Tiiny Pocket** card showing the
+  device state and offering the same key sync;
+- a **Voice studio** card: pick a saved voice or describe a new one, speak a
+  line, play it, and keep it under a name for later use.
+
+The client talks to a small host route mounted at `/tiiny/api` by the same
+plugin, so the browser never receives the device credential until it explicitly
+reveals it. The route is served only on the DSH web server's loopback listener.
+
+## Voice: describe a voice, keep it, reuse it
+
+The Tiiny synthesizes speech on its running text-to-speech models. Each running
+model is addressed on its own port (`/v1/audio/speech`), falling back to the
+device hub when that port rejects the request. The Tiiny is shared with other
+agents and with your own model picks, so a model is only loaded when the NPU is
+otherwise idle (see **The Tiiny is a shared device** below).
+
+| Tool | What it does |
+| --- | --- |
+| `tiiny_speech_design` | Speak text in a voice described in plain words; `name` saves the voice for reuse |
+| `tiiny_speech` | Speak text in a saved voice (`voice=<name>`), a preset (`preset=F1`), or with a style instruction |
+| `tiiny_speech_voices` | Running speech models, their modes, preset names and languages, and the saved voice library |
+
+**Voice design** (`Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`) turns a description
+into a voice: gender, age, timbre, pitch, pace, accent, emotion and delivery.
+The design model renders a given description consistently, so a described voice
+is saved as its description (plus a sample of the rendering) under the voice
+library:
+
+```
+tiiny-voices/<name>/
+  voice.json      # description, model, audio format, sample length
+  reference.wav   # the rendered sample of the voice
+```
+
+Later calls name it (`voice: "narrator-alto"`) and it is re-rendered from the
+stored description, so the same voice keeps working in later sessions and for
+long scripts. The library lives in the plugin's `tiiny-voices/` folder
+(`TIINY_VOICES_DIR` overrides it). Saving a voice requires a voice-design model
+on the device; without one the tool says which model to install.
+
+**Preset voices** (`Supertone/supertonic-3`, Kokoro, VibeVoice) use the names the
+model reports (`F1`…`F5`, `M1`…`M5` on Supertonic). An unknown name fails with the
+list of valid ones. Supertonic changes pace with `speed`; the Qwen3 TTS runtimes
+accept the field but ignore it, and the result notes say so.
+
+**Voice cloning** — the store lists `Qwen/Qwen3-TTS-12Hz-1.7B-Base` and other
+Voice Clone models with `Input Text,Audio`, but this device firmware does not
+expose reference-audio cloning: its speech API takes only a speaker name as
+`voice` (a clip or base64 string is rejected as an unsupported speaker, and
+every clone runtime only reports `voice_clone` while answering
+`custom_voice is not supported by this model`). `tiiny_speech` therefore refuses
+a `reference_path` request with an explanation instead of speaking it in some
+other voice. Described voices cover the "make me a voice like this" case today;
+if a firmware update adds the clone route, the plugin's reference preparation
+(`prepareReference`, 24 kHz mono WAV) is already in place.
+
+**The Tiiny is a shared device.** Speech never evicts a model someone else
+loaded just to warm up its own:
+
+- a speech model that is already running is used as-is;
+- if the right model is not loaded and the device is busy with other models,
+  the request is refused with an explanation instead of replacing them (pass
+  `force: true` to load anyway; the evicted models are listed in the result);
+- on an otherwise idle device the downloaded model is loaded automatically;
+- described voices need a running voice-design model — the device hub does not
+  render a design without one, and a preset model never stands in for it.
+
+Results save under `tiiny-voices/` in the session working directory (or
+`save_path`) with the requested format, and report duration and the audio format
+the model actually produced. Speech runs as a Tiiny background job by default, so
+the conversation stays free while a model loads; the conversation's chat model is
+reloaded afterwards if the device had evicted it. Conversation tool rows show an
+audio player, the spoken text and the voice description.
+
+## Image tools
+
+Two agent tools expose the device's image models to the current conversation:
+
+| Tool | What it does |
+| --- | --- |
+| `tiiny_image_generate` | Draw an image from a prompt (`size` like `1024x1024` optional) |
+| `tiiny_image_edit` | Modify an existing image file with an instruction prompt |
+
+Both auto-select a suitable device model (loaded models first), load it through
+the same ensure flow the UI uses, and call the device's OpenAI-compatible
+`/v1/images/generations` / `/v1/images/edits` API. In auto mode, a model whose
+runtime fails falls through to the next candidate. Editing requires an
+edit-capable model (for example `Qwen/Qwen-Image-2.1` or its viggle-turbo
+variant); `Z-Image-Turbo` generates only.
+
+Results are saved under `tiiny-images/` in the session working directory (or
+`save_path`), committed to the attachment store, and returned to the agent as
+an image block when the conversation's model route declares image input —
+otherwise as the saved path plus metadata. Device evictions made to load the
+image model are reported in the result notes.
+
+The image is also appended to the conversation itself as a logged user-role
+image message after the tool result (`deferContext`). Tool rows fold into the
+collapsible work-details group when a turn completes, but logged image
+messages render inline in every client, so the picture is visible without
+expanding anything and without depending on the plugin's client bundle.
+
+The plugin's client bundle additionally registers conversation tool views and
+a turn-tail gallery for the image tools (image, prompt, model, path, notes;
+click for full size) for tabs running the current bundle.
+
+## File previews (3D and video)
+
+`.mp4`, `.m4v`, `.webm`, `.mov`, and `.ogv` open in the right-Sidebar document
+preview as a native video player with transport controls, duration and size.
+`.wav`, `.mp3`, `.flac`, and `.ogg` play the same way in the audio player, which
+also answers `GET /tiiny/api/files?path=…` for the saved-voice files that live
+outside the conversation's workspace.
+The renderer registers through `ctx.documentPreviews` (`bytes-complete`,
+`extension` band) and plays the complete bytes from a Blob URL, revoking it on
+unmount.
+
+Media results in the conversation (`media_assemble`, `media_svg_animate`,
+`media_keyframes`) render a compact card with the path and an **Open preview**
+button that opens the same pane.
+
+## 3D preview
+
+`.glb` files registered by the plugin open in the right-Sidebar document preview
+with an interactive viewer: orbit by dragging, wheel to zoom, auto-rotate, and
+a triangle count. The viewer is implemented in the plugin — a small glTF-binary
+reader plus a WebGL2 renderer (derivative-based flat shading, base-color texture
+support) with no external libraries. It registers through
+`ctx.documentPreviews` with `loading: 'bytes-complete'` and an `extension`-band
+match on `.glb`, so it outranks the plain-text fallback and binary files are not
+offered as text.
+
+3D results in the conversation also render the same viewer inside the tool row
+(and in the turn-tail card), with an **Open preview** button that opens the file
+in the Sidebar pane. If WebGL2 is unavailable, both surfaces show the saved path
+and a readable reason instead of failing silently.
+
+## Background jobs and progress
+
+Long device work does not block the conversation. `tiiny_image_to_3d`,
+`tiiny_image_generate`, `tiiny_image_edit`, `tiiny_speech_design`,
+`tiiny_speech`, and `tiiny_speech_run` all run in the background by default;
+pass `background: false` to wait for the result in the tool call instead. Image jobs report stages (`preparing <model>` → `generating with
+<model>` → `saving image`) while 3D reports device step counts with an ETA. The tool returns a job id at once; the work is
+registered through the harness job registry (`ctx.jobs`), so it appears in the
+session Jobs list with elapsed time, a stop control, and the completion notice
+the harness already delivers to the agent.
+
+The id a tool returns **is** the registry id (for example
+`tiiny-41c15818bd7d404b`), so `job_output`, `job_kill`, the Jobs list, the
+Wait-for-jobs view, and `tiiny_jobs` all name the same job; there is no second
+job to poll. Its final read carries a one-line result
+(`Audio saved [design, voice narrator-alto]: /path/file.wav`). Requests that can
+be rejected without touching the device — an unknown preset name, a clone request
+the firmware cannot serve — fail the tool call itself and never create a job.
+A job that fails inside the work keeps the reason as its failure detail. A job
+owned by a conversation stays registered while that conversation is live, even
+after the tool call returns. Without a job registry the work still runs,
+detached, and the mirror reports it.
+
+Progress is device-driven, with a live ETA. The 3D pipeline reports its stage
+and step counts (`shape 62% · (step 2879/2983) · ETA 1m 40s · stage 1/3`); the
+ETA is extrapolated from the observed step rate.
+
+`tiiny_jobs` lists this conversation's jobs (or one by id) with progress, ETA,
+status, elapsed time and result path. Use it instead of `job_output` when an id
+is uncertain: jobs live in the harness process, so a harness restart drops them
+and an old id no longer resolves.
+
+The 3D service is single-concurrency; a stage submitted while another runs
+waits and reports that it is queued rather than failing.
+
+The plugin also mirrors its jobs at `GET /tiiny/api/jobs?session=<id>` and the
+client bundle renders a **Waiting on Tiiny** strip above the composer: the
+active job's label, progress bar, and ETA, a details list with every running
+and recently finished job, and a Stop button (`POST /tiiny/api/job/kill`, which
+stops both the engine work and the registry job). Finished entries linger only
+while their saved file exists (otherwise 30 s), so a burst of speech does not
+fill the card. A background image job posts its finished image into the
+conversation when it completes; a background speech job announces its saved
+path in the completion notice instead.
+
+### Speaking without a conversation
+
+`tiiny_speech_run` is the same speech engine for callers that are not in a
+conversation — a headless harness, a script, or a future automatic step that
+speaks a notice or a before-answer line. It takes `voice=<saved name>`,
+`preset=<name>`, or `describe=<words>`, runs through the identical job path
+(the registry when one is mounted, detached otherwise), and writes into the
+process working directory when no session working directory exists. TTS
+runtimes are fast (a sentence is well under a few seconds), so a step that
+always calls it as a background job is mostly overhead; call it with
+`background: false` in that case.
+
+## Vector & motion studio
+
+Five host-side tools (no NPU) cover tracing, SVG authoring, and animation.
+They need `potrace`, `librsvg` (`rsvg-convert`), `ffmpeg`, and ImageMagick on the
+host; color tracing additionally needs `vtracer`. Without `vtracer`,
+`media_trace` says so and suggests `mode: "mono"` instead of failing with a raw
+spawn error.
+
+- `media_trace` — color vectorization (`vtracer --preset poster`) or mono line
+  art (`magick` threshold → `potrace`). Saves `.svg`, previews inline, and
+  reports the SVG's own geometry alongside the preview raster.
+- `media_svg_render` — accepts inline SVG **text** or a file, so the agent can
+  author SVG and see it rasterized without a file round-trip.
+- `media_svg_animate` — `tracks: [{id, easing, keys: [{t, x, y, rotate, scale,
+  opacity}]}]` and `draw: [{id, from, to}]` for stroke draw-on. Emits a
+  standards SMIL `.svg` plus a raster preview, because rsvg cannot render SMIL:
+  the plugin samples its own keyframe interpolator per frame, rasterizes, and
+  assembles with ffmpeg (palette GIF or H.264 MP4). Every referenced `id` is
+  resolved before rendering: an unknown id is an error that names the ids the
+  document does have, rather than a static animation that looks like success.
+- `media_keyframes` — ordered raster/SVG keys with per-key holds and crossfades
+  (`xfade`), optional sprite sheet. This is the path for drawn keyframe
+  sequences and image-model generation frames.
+- `media_assemble` — timeline of clips and stills with Ken Burns drift,
+  crossfades, optional audio mux and burned-in subtitles. `ken_burns: true`
+  synthesizes the drift inside `zoompan`, so a still holds for exactly its
+  `duration` while the camera slowly pushes in.
+
+Every tool rasterizes a preview and appends it to the conversation as a logged
+image message, so you see the result inline; SVG/GIF/MP4 files remain in
+`tiiny-media/` (or `save_path`).
+
+## Image to 3D
+
+`tiiny_image_to_3d` drives the Hunyuan3D-2.1 staged task API on the model's
+instance port. Before the geometry stages it runs mandatory pre-passes
+(`preprocess: false` disables them):
+
+1. **Contrast normalization** — grayscale mean/σ is measured; low-contrast
+   inputs get `-auto-level` plus a sigmoidal contrast curve, and the long side
+   is capped at 1024px.
+2. **Subject isolation** — the device's own `background` stage (`return_mask`)
+   produces an `image_no_bg.png` cutout with a mask; if that stage is
+   unavailable the tool falls back to a local border flood-fill.
+3. **Square matte** — the cutout is centered on a 1024×1024 white matte so the
+   model sees a neutral, isolated subject.
+
+The result notes report the measured contrast before/after and which isolation
+path was used. Then: `shape` (image → mesh), `texture` (mesh + image →
+material), `export` (mesh + material → painted GLB). Each stage is submitted as multipart
+form-data with `input_refs` naming upstream `{task_id, artifact_id}` pairs,
+polled to completion, and the exported `model/gltf-binary` artifact is
+downloaded and saved under `tiiny-3d/` (or `save_path`). `quality` maps to the
+device's `fast|balance|quality` tiers. The whole pipeline takes several
+minutes; the tool reports the saved path and size.
+
+Two safeguards keep conversations working:
+
+- **Failure memory** — models whose image calls fail device-side (5xx) are
+  remembered in `~/.local/tiiny/image-model-health.json` for 24 h and tried last
+  in auto mode, so a broken model is not retried on every call. Expired entries
+  are dropped (and the file rewritten or removed) on the next read, so a model
+  that has since recovered returns to normal ranking. An explicit `model`
+  argument always bypasses the memory.
+- **Chat-model restore** — loading a big image model can evict the
+  conversation's own chat model. After the image operation the plugin reloads
+  it (unloading image models if the device stalls), so the next agent step
+  still has its model.
+
+## Conversation model switches
+
+When you change the model of an open conversation to a Tiiny model (composer
+model picker or `/model`), the plugin automatically tries to load that model on
+the device through `POST /tiiny/api/ensure`:
+
+- if the model is already loaded, nothing happens beyond a short confirmation;
+- otherwise the device starts loading it and a floating notice shows progress
+  until the model is running (the device may evict idle models itself, which
+  the notice reports);
+- if the load fails — for example not enough free NPU memory — the notice lists
+  the currently loaded models with their NPU usage and lets you pick which ones
+  to unload. **Unload & load** stops the selected models and retries the load in
+  one step.
+
+The first observation of a conversation only records a baseline, so opening a
+session never triggers a load; only an actual model change does.
+
+## Model provider
+
+The Tiiny is registered in DSH as the custom OpenAI-compatible provider route
+`tiiny` through `@deepseek-ai/dsh-llm-pi-ai`. The route uses
+`apiKeyEnv: TIINY_API_KEY`, but the key is stored in the DSH credential store
+(`~/.dsh/.credentials.yaml`) rather than in a service environment file.
+
+The Tiiny Settings page can copy the current device auth key into that
+credential reference. The key also works on the Tiiny's OpenAI-compatible
+endpoint, so no second key or env file is needed. Edit the route's endpoint,
+display name, models, and capability metadata from **Settings → Models →
+Tiiny Pocket**.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `tiiny_status` | NPU utilization, loaded models, CPU/RAM, hardware health |
+| `tiiny_models` | List installed, store, or running models |
+| `tiiny_load` | Load a downloaded model into NPU memory |
+| `tiiny_unload` | Unload one model, or `model: "all"` |
+| `tiiny_speech_design` | Describe a voice in words and speak (save it with `name`) |
+| `tiiny_speech` | Speak in a saved voice, a preset, or with a style instruction |
+| `tiiny_speech_voices` | Speech models, modes, presets, languages, saved voices |
+| `tiiny_speech_run` | Headless speech: the same voices and job path, no conversation |
+| `tiiny_wifi` | Wi-Fi status / on / off / disconnect |
+| `tiiny_image_generate` | Draw an image on the device's image models |
+| `tiiny_image_edit` | Modify an existing image with an edit-capable model |
+| `tiiny_image_to_3d` | Image → textured GLB mesh via Hunyuan3D-2.1 (shape → texture → export) |
+| `media_trace` | Raster → clean SVG (color via vtracer, mono via potrace) |
+| `media_svg_render` | Inline SVG text or `.svg` file → PNG at any width |
+| `media_svg_animate` | Per-element keyframe tracks + draw-on → animated SVG **and** GIF/MP4 |
+| `media_keyframes` | Ordered keyframe images → crossfaded GIF/MP4 (+ sprite sheet) |
+| `media_assemble` | Clips/stills → MP4 with Ken Burns, crossfades, audio, subtitles |
+
+## Configuration
+
+By default the plugin reads the device address and auth key from
+`~/.local/tiiny/config.json`, which the Tiiny CLI maintains. Override them in a
+profile patch when needed:
+
+```yaml
+- id: tiiny
+  name: dsh-tiiny
+  config:
+    deviceAddress: 192.168.86.3
+    authKey: <key>
+    timeoutMs: 15000
+```
+
+Environment fallbacks: `TIINY_DEVICE_ADDRESS`, `TIINY_AUTH_KEY`.
+Saved voices live in the session workspace's `tiiny-voices/` folder by default.
+Set `voicesDir` in the plugin config (or `TIINY_VOICES_DIR`) to share one
+library across conversations, for example a user-wide `~/.local/tiiny/voices`.
+Under the harness file sandbox the rest of `~/.local` is read-only, so a
+user-wide library must exist before the plugin writes to it:
+
+```yaml
+- id: tiiny
+  name: dsh-tiiny
+  config:
+    voicesDir: /home/you/.local/tiiny/voices
+```
+
+## Install
+
+From a local checkout (the plugin is linked, so edits apply on restart):
+
+```sh
+dsh plugin --profile web add ./dsh-tiiny-plugin
+```
+
+Or from the repository once published: `dsh plugin --profile web add github:<owner>/dsh-tiiny`.
+After installing, reload the web page so the **Tiiny** Settings section and the
+conversation tool views register.
+
+Runtime requirements: DSH 0.2.x, the Tiiny CLI at `~/.local/tiiny` (for Wi-Fi
+and download operations), and `ffmpeg`/`ffprobe` on the host for audio duration
+and reference preparation. The vector/motion tools additionally need `potrace`,
+`librsvg`, ImageMagick, and optionally `vtracer`.
+
+## Contributing
+
+- Node 20+; no build step. `npm run lint` syntax-checks both bundles.
+- `index.js` is the Host plugin (tools plus the `/tiiny/api/*` routes the client
+  calls); `lib/client.js` is the browser bundle registered through `dsh.client`.
+- Keep behavior verified against a real device before documenting it. The
+  speech API's quirks (explicit `model` on the hub, per-instance ports,
+  reference clips rejected) are recorded in the code comments and the
+  [changelog](CHANGELOG.md).
+- `tiiny-voices/` is ignored: voices are personal data, not source.
+
+## Notes
+
+- Uses the device's local management API (`/api/v1/...`) directly.
+- Wi-Fi joining is interactive in the Tiiny CLI, so `tiiny_wifi` only covers
+  status, on/off, and disconnect. Run `tiiny wifi connect` in a terminal to
+  join a new network.
+- Firmware upgrades go through Tiiny's cloud service; use `tiiny upgrade`.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Voice samples you generate belong to you; do not
+commit `tiiny-voices/` (it is ignored by default). Tiiny hardware and model
+weights are subject to their own terms.

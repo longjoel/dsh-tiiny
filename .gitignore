@@ -1,0 +1,16 @@
+# Learned voices (voice.json + reference.wav) — personal or generated, not source.
+tiiny-voices/
+
+# Generated media and device artifacts
+tiiny-images/
+tiiny-3d/
+tiiny-media/
+
+# Scratch and local test harnesses
+.scratch/
+.*.mjs
+
+# Tooling
+node_modules/
+*.log
+.DS_Store

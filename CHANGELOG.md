@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to this project are documented here. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.13.0] - 2026-12-10
+
+### Added
+
+- **Voice tools.** `tiiny_speech_design` speaks in a voice described in plain
+  words and saves it by name; `tiiny_speech` replays that saved voice, or a
+  preset, on the device; `tiiny_speech_voices` reports running speech models,
+  their voice modes, presets, languages, and the saved voice library.
+- **Headless speech.** `tiiny_speech_run` runs the same engine without a
+  conversation (announcements, narration, a spoken version of a file).
+- **Voice studio** in Settings → Tiiny: pick or describe a voice, speak a line,
+  and keep it under a name.
+- **Audio results** play inline (native player with speed control), saved under
+  `tiiny-voices/`; the library is per workspace and configurable with
+  `config.voicesDir` / `TIINY_VOICES_DIR`.
+
+### Changed
+
+- Background jobs now register with the **harness job registry** and return its
+  id, so `job_output`, `job_kill`, the Jobs list and `tiiny_jobs` name the same
+  job. Image, 3D and speech jobs all share this path.
+- Speech requests that can be rejected without touching the device (unknown
+  preset, unsupported clone) fail the tool call and create no job.
+- The plugin no longer writes into its own source tree: the voice library
+  defaults to the session workspace.
+
+### Fixed
+
+- `tiiny_speech_run` was registered on a context without a tool registry, which
+  would have failed plugin activation.
+- Saved voices named in `tiiny_speech voice=<name>` were refused.
+- A design request could be answered by a preset model, and a dead design
+  runtime was masked as a hub error.
+
+### Known limitations
+
+- **Voice cloning from a reference clip** is not available: the device speech
+  API accepts only a speaker name, and every Voice Clone model answers
+  `custom_voice is not supported by this model`. The limitation is documented
+  in the README and enforced with a clear error.
+- The Qwen3 TTS runtimes accept `speed` but ignore it; only Supertonic applies it.
+- The voice studio and inline players require the client bundle to be loaded by
+  the harness (install the bundle, then reload the page).
+
+## [0.12.1]
+
+- Initial public snapshot: device status, model management, image generation and
+  editing, image-to-3D, vector/motion media tools, Settings UI, and the
+  OpenAI-compatible model provider route.

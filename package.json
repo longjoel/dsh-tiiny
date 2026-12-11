@@ -1,0 +1,68 @@
+{
+  "name": "dsh-tiiny",
+  "version": "0.13.0",
+  "description": "Manage a Tiiny Pocket device from DeepSeek Harness: status, models, image/3D/voice generation, and a Settings panel.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "dsh": ">=0.2.0 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-models"
+      ],
+      "platform": "web"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "tiiny",
+    "npu",
+    "local-ai",
+    "text-to-speech",
+    "voice-design",
+    "image-generation",
+    "3d"
+  ],
+  "author": "Joel Longanecker (https://github.com/longjoel)",
+  "homepage": "https://github.com/longjoel/dsh-tiiny#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/longjoel/dsh-tiiny.git"
+  },
+  "bugs": {
+    "url": "https://github.com/longjoel/dsh-tiiny/issues"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "lint": "node --check index.js && node --check lib/client.js",
+    "test": "node --test"
+  }
+}

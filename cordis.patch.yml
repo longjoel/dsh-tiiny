@@ -1,0 +1,17 @@
+# Tiiny Pocket management tools for DeepSeek Harness.
+#
+# Configuration is optional. When omitted, the plugin reads the device address
+# and auth key from ~/.local/tiiny/config.json, which the Tiiny CLI maintains.
+#
+# Override example (in a profile's cordis.patch.yml, same id):
+#
+#   - id: tiiny
+#     name: dsh-tiiny
+#     config:
+#       deviceAddress: 192.168.86.3
+#       authKey: ...
+#       timeoutMs: 15000
+
+- insert:
+    - id: tiiny
+      name: dsh-tiiny

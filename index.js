@@ -1,0 +1,3799 @@
+/**
+ * Tiiny Pocket management tools and web-UI backend.
+ *
+ * Talks to the device's local HTTP management API (the same API the `tiiny`
+ * CLI uses). The device multiplexes service APIs by HTTP Host header:
+ * openai.api.tiiny, anthropic.api.tiiny, ollama.api.tiiny, auth.api.tiiny,
+ * wifi.api.tiiny, hardware-upgrade.api.tiiny, and so on.
+ *
+ * @module dsh-tiiny
+ */
+
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, join, resolve, sep } from 'node:path'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
+import { request as httpRequest } from 'node:http'
+
+const execFileAsync = promisify(execFile)
+
+/** Cordis plugin name. */
+export const name = 'tiiny'
+/** Services used by the tool registry and provider credential bridge. */
+export const inject = ['tools', 'credentials']
+
+const TIINY_CONFIG = join(homedir(), '.local', 'tiiny', 'config.json')
+const TIINY_BIN = join(homedir(), '.local', 'tiiny', 'bin', 'tiiny')
+const DSH_ENV = join(homedir(), '.config', 'tiiny', 'dsh.env')
+
+/** Service hostnames the device routes by HTTP Host header. */
+const SERVICES = [
+  { host: 'openai.api.tiiny', note: 'OpenAI-compatible models (/v1)' },
+  { host: 'anthropic.api.tiiny', note: 'Anthropic-compatible API' },
+  { host: 'ollama.api.tiiny', note: 'Ollama-compatible API' },
+  { host: 'auth.api.tiiny', note: 'Account sign-in and device unlock' },
+  { host: 'wifi.api.tiiny', note: 'Wi-Fi state and network addresses' },
+  { host: 'agents.api.tiiny', note: 'Agent/media services (/health)' },
+  { host: 'hardware-upgrade.api.tiiny', note: 'Firmware update checks' },
+  { host: 'addressconnector.api.tiiny', note: 'Connector services (/health)' },
+  { host: 'servicep8800.api.tiiny', note: 'Service port 8800' },
+  { host: 'kb.tiiny.local', note: 'Knowledge-base mDNS name' },
+]
+
+function readTiinyConfig() {
+  try {
+    return JSON.parse(readFileSync(TIINY_CONFIG, 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+function readProviderKey() {
+  try {
+    const text = readFileSync(DSH_ENV, 'utf8')
+    const match = text.match(/TIINY_API_KEY\s*=\s*['"]?([^'"\s]+)/)
+    return match?.[1]
+  } catch {
+    return undefined
+  }
+}
+
+/** Credential reference the DSH Tiiny provider route reads. */
+const PROVIDER_CREDENTIAL_REF = 'TIINY_API_KEY'
+
+async function describeProviderCredential(ctx) {
+  try {
+    return await ctx.credentials.describe(PROVIDER_CREDENTIAL_REF)
+  } catch (error) {
+    return { configured: false, writable: false, error: String(error?.message ?? error) }
+  }
+}
+
+async function syncProviderCredential(ctx, config) {
+  const { authKey } = resolveConnection(config)
+  if (!authKey) throw new Error('The device has no auth key to use as a provider credential.')
+  await ctx.credentials.set(PROVIDER_CREDENTIAL_REF, authKey)
+  return await describeProviderCredential(ctx)
+}
+
+function resolveAddress(config = {}) {
+  const file = readTiinyConfig()
+  const address = config.deviceAddress || process.env.TIINY_DEVICE_ADDRESS || file.deviceAddress
+  if (!address) {
+    throw new Error('No Tiiny device address. Set config.deviceAddress, TIINY_DEVICE_ADDRESS, or run `tiiny connect <ip>`.')
+  }
+  return address
+}
+
+function resolveConnection(config = {}) {
+  const file = readTiinyConfig()
+  const address = resolveAddress(config)
+  const authKey = config.authKey || process.env.TIINY_AUTH_KEY || file?.account?.authKey
+  const port = Number(config.devicePort ?? file?.devicePort ?? 80)
+  return { address, authKey, port, timeoutMs: config.timeoutMs ?? 15000 }
+}
+
+/** Minimal JSON HTTP call that can set a custom Host header (fetch cannot). */
+function httpJson(address, path, { method = 'GET', headers = {}, body, timeoutMs = 15000, signal, port = 80, raw = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined
+      : (typeof body === 'string' ? body : Buffer.isBuffer(body) ? body : JSON.stringify(body))
+    const req = httpRequest({
+      host: address,
+      port,
+      path,
+      method,
+      headers: {
+        ...(payload === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }),
+        ...headers,
+      },
+      timeout: timeoutMs,
+    }, (res) => {
+      if (raw) {
+        const chunks = []
+        res.on('data', (chunk) => { chunks.push(chunk) })
+        // Keep the response headers: speech responses carry X-Audio-Format and
+        // X-Sample-Rate, which name the format better than sniffing bytes can.
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks), text: '', headers: res.headers }))
+        res.on('error', reject)
+      } else {
+        let text = ''
+        res.setEncoding('utf8')
+        res.on('data', (chunk) => { text += chunk })
+        res.on('end', () => {
+          let parsed = text
+          try { parsed = JSON.parse(text) } catch { /* keep text */ }
+          resolve({ status: res.statusCode ?? 0, body: parsed, text })
+        })
+      }
+    })
+    req.on('timeout', () => req.destroy(new Error(`timed out after ${timeoutMs}ms`)))
+    req.on('error', reject)
+    if (signal) {
+      const onAbort = () => req.destroy(new Error('aborted'))
+      if (signal.aborted) onAbort()
+      else {
+        signal.addEventListener('abort', onAbort, { once: true })
+        req.on('close', () => signal.removeEventListener('abort', onAbort))
+      }
+    }
+    if (payload !== undefined) req.write(payload)
+    req.end()
+  })
+}
+
+async function call(config, path, { method = 'GET', body, host, auth = true, timeoutMs, signal, headers: extraHeaders, port, raw } = {}) {
+  const connection = resolveConnection(config)
+  const { address, authKey } = connection
+  const headers = { ...(extraHeaders ?? {}) }
+  if (host) headers.Host = host
+  if (auth && authKey) headers.Authorization = `Bearer ${authKey}`
+  let response
+  try {
+    response = await httpJson(address, path, { method, headers, body, timeoutMs: timeoutMs ?? connection.timeoutMs, signal, port: port ?? connection.port, raw })
+  } catch (error) {
+    throw new Error(`Cannot reach Tiiny at ${address}: ${error?.message ?? error}`)
+  }
+  const describeBody = () => {
+    const text = Buffer.isBuffer(response.body) ? response.body.toString('utf8') : typeof response.body === 'string' ? response.body : JSON.stringify(response.body)
+    return String(text).slice(0, 300)
+  }
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error(`Tiiny ${method} ${host ? `[${host}] ` : ''}${path} failed (${response.status}): ${describeBody()}`)
+  }
+  if (Buffer.isBuffer(response.body) && /^\s*application\/json/i.test(response.headers?.['content-type'] ?? '')) {
+    // A JSON body on a binary endpoint is the device reporting an error with 200.
+    let parsed
+    try { parsed = JSON.parse(response.body.toString('utf8')) } catch { parsed = null }
+    if (parsed && typeof parsed === 'object') return parsed
+  }
+  return response.body
+}
+
+function api(config, path, options = {}) {
+  return call(config, path, options)
+}
+
+function vhost(config, host, path, options = {}) {
+  return call(config, path, { ...options, host })
+}
+
+async function runTiiny(args, timeoutMs = 30000) {
+  try {
+    const { stdout, stderr } = await execFileAsync(TIINY_BIN, args, { timeout: timeoutMs })
+    return `${stdout}${stderr}`.trim()
+  } catch (error) {
+    const detail = `${error?.stdout ?? ''}${error?.stderr ?? ''}`.trim() || error?.message || String(error)
+    throw new Error(`tiiny ${args.join(' ')} failed: ${detail}`)
+  }
+}
+
+async function settle(promise) {
+  try {
+    return { ok: true, value: await promise }
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) }
+  }
+}
+
+function parseScan(text) {
+  const rows = []
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('|')) continue
+    const cells = line.split('|').map((cell) => cell.trim())
+    // | # | Name | Device ID | Connection | IP Address | Status |
+    if (cells.length < 7 || cells[1] === '#' || !/^\d+$/.test(cells[1] ?? '')) continue
+    rows.push({
+      name: cells[2],
+      id: cells[3],
+      connection: cells[4],
+      ips: (cells[5] ?? '').split(',').map((ip) => ip.trim()).filter(Boolean),
+      status: cells[6],
+    })
+  }
+  return rows
+}
+
+let scanCache = { at: 0, value: null }
+
+async function scanDevices() {
+  if (scanCache.value && Date.now() - scanCache.at < 15000) return scanCache.value
+  const text = await runTiiny(['scan'], 20000)
+  const devices = parseScan(text)
+  const value = devices[0] ?? null
+  scanCache = { at: Date.now(), value }
+  return value
+}
+
+function parseAuthInfo(text) {
+  if (!text) return null
+  const username = text.match(/Username:\s*(.+)/)?.[1]?.trim()
+  const email = text.match(/Email:\s*(.+)/)?.[1]?.trim()
+  return username || email ? { username: username ?? null, email: email ?? null } : null
+}
+
+function parseCredential(text) {
+  if (!text) return null
+  return text.match(/API Credentials:\s*(\S+)/)?.[1] ?? null
+}
+
+async function attemptUnlock(config, authKey) {
+  return await settle(vhost(config, 'auth.api.tiiny', '/api/v1/account/unlock_with_auth_key', {
+    method: 'POST',
+    body: { auth_key: authKey },
+  }))
+}
+
+let identityCache = { at: 0, value: null }
+
+async function readIdentity() {
+  if (identityCache.value && Date.now() - identityCache.at < 60000) return identityCache.value
+  const [account, credential] = await Promise.all([
+    settle(runTiiny(['auth', 'info'])),
+    settle(runTiiny(['auth', 'key'])),
+  ])
+  const value = {
+    account: account.ok ? parseAuthInfo(account.value) : null,
+    credential: credential.ok ? parseCredential(credential.value) : null,
+  }
+  identityCache = { at: Date.now(), value }
+  return value
+}
+
+function authState(authKey, unlock) {
+  if (!authKey) return { state: 'missing', message: 'No device credential configured.' }
+  if (unlock.ok) {
+    const dataState = unlock.value?.data_state
+    if (dataState === 'unlocked') return { state: 'unlocked', message: 'Device unlocked.' }
+    return { state: 'locked', message: `Device state: ${dataState ?? 'unknown'}.` }
+  }
+  const error = unlock.error ?? ''
+  if (/requires_password|main_password_wrong|auth_failed|forbidden|\b403\b/.test(error)) {
+    return { state: 'locked', message: 'Device is locked. Sign in or unlock with the main password.' }
+  }
+  return { state: 'unreachable', message: unlock.error ?? 'Device unreachable.' }
+}
+
+async function checkMainPassword(config, mainPassword) {
+  if (!mainPassword) return { ok: true }
+  return await settle(vhost(config, 'auth.api.tiiny', '/api/v1/account/check_main_password', {
+    method: 'POST',
+    body: { password: mainPassword, main_password: mainPassword },
+  }))
+}
+
+function buildEndpoints(config, scan, wifi) {
+  const address = resolveAddress(config)
+  const endpoints = []
+  const seen = new Set()
+  const add = (value, label, kind) => {
+    if (!value || seen.has(value)) return
+    seen.add(value)
+    endpoints.push({ address: value, label, kind })
+  }
+  add(address, 'USB-C', 'usb')
+  if (wifi?.ipv4_address) add(wifi.ipv4_address, 'Wi-Fi', 'wifi')
+  for (const ip of wifi?.ipv6_addresses ?? []) add(ip, 'Wi-Fi IPv6', 'ipv6')
+  for (const ip of scan?.ips ?? []) add(ip, 'Discovered', 'other')
+  return endpoints
+}
+
+async function buildSummary(ctx, config) {
+  const { authKey, address } = resolveConnection(config)
+  const [npu, running, hardware, models, wifi, upgrade, unlock] = await Promise.all([
+    settle(api(config, '/api/v1/models/npu/status')),
+    settle(api(config, '/api/v1/models/running')),
+    settle(api(config, '/api/v1/npu/status')),
+    settle(api(config, '/api/v1/models/')),
+    settle(vhost(config, 'wifi.api.tiiny', '/api/v1/sys/wifi/connection_status')),
+    settle(vhost(config, 'hardware-upgrade.api.tiiny', '/api/upgrade/status')),
+    authKey ? attemptUnlock(config, authKey) : Promise.resolve({ ok: false, error: 'missing auth key' }),
+  ])
+  const auth = authState(authKey, unlock)
+  const [scan, identity] = await Promise.all([
+    settle(scanDevices()),
+    auth.state === 'unlocked' ? settle(readIdentity()) : Promise.resolve({ ok: false }),
+  ])
+  const wifiValue = wifi.ok ? wifi.value : null
+  return {
+    device: {
+      name: scan.ok ? scan.value?.name ?? null : null,
+      id: scan.ok ? scan.value?.id ?? null : null,
+      connection: scan.ok ? scan.value?.connection ?? null : null,
+      status: scan.ok ? scan.value?.status ?? null : null,
+      version: upgrade.ok ? upgrade.value?.data?.current_version ?? null : null,
+      loadedModel: npu.ok ? npu.value?.models?.[0]?.model_id ?? null : null,
+    },
+    auth: {
+      ...auth,
+      account: identity.ok ? identity.value.account : null,
+      credential: identity.ok ? identity.value.credential : null,
+      deviceKey: authKey ?? null,
+      providerKey: readProviderKey() ?? null,
+      mainPasswordExists: unlock.ok ? (unlock.value?.main_password_exists ?? null) : null,
+      requiresPassword: !unlock.ok && /requires_password/.test(unlock.error ?? ''),
+    },
+    status: {
+      npu: npu.ok ? npu.value : null,
+      running: running.ok ? running.value : null,
+      hardware: hardware.ok ? hardware.value : null,
+    },
+    models: models.ok ? models.value?.data ?? [] : [],
+    wifi: wifiValue,
+    upgrade: upgrade.ok ? upgrade.value?.data ?? null : null,
+    endpoints: buildEndpoints(config, scan.ok ? scan.value : null, wifiValue),
+    services: SERVICES,
+    provider: {
+      id: 'tiiny',
+      displayName: 'Tiiny Pocket',
+      baseURL: `http://${address}/v1`,
+      model: npu.ok ? npu.value?.models?.[0]?.model_id ?? null : null,
+      credentialRef: PROVIDER_CREDENTIAL_REF,
+      credential: await describeProviderCredential(ctx),
+    },
+  }
+}
+
+function persistAuthKey(authKey) {
+  const file = readTiinyConfig()
+  file.account = { ...(file.account ?? {}), authKey }
+  writeFileSync(TIINY_CONFIG, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 })
+  identityCache = { at: 0, value: null }
+}
+
+function extractAuthKey(data) {
+  const nested = data?.data ?? {}
+  return data?.auth_key ?? data?.authKey ?? data?.auth_token ?? data?.token
+    ?? nested.auth_key ?? nested.authKey ?? nested.auth_token ?? nested.token
+    ?? null
+}
+
+async function login(config, { username, password, mainPassword } = {}) {
+  if (!username || !password) throw new Error('Username and password are required.')
+  const address = resolveAddress(config)
+  let response
+  try {
+    response = await httpJson(address, '/api/v1/account/auth', {
+      method: 'POST',
+      headers: { Host: 'auth.api.tiiny' },
+      body: { username, user_name: username, password },
+      timeoutMs: config.timeoutMs ?? 15000,
+    })
+  } catch (error) {
+    throw new Error(`Cannot reach Tiiny at ${address}: ${error?.message ?? error}`)
+  }
+  const data = response.body ?? {}
+  if (response.status === 403 && data.error === 'password_wrong') throw new Error('Wrong username or password.')
+  if (response.status >= 400) throw new Error(`Sign-in failed (${response.status}): ${JSON.stringify(data)}`)
+
+  const nested = data.data ?? {}
+  const mainPasswordExists = data.main_password_exists ?? nested.main_password_exists ?? null
+  let authKey = extractAuthKey(data)
+  if (authKey && !mainPassword) persistAuthKey(authKey)
+  if (!authKey) {
+    if (data.need_password === true || mainPasswordExists === true) {
+      if (!mainPassword) return { needPassword: true, mainPasswordExists }
+      const checked = await checkMainPassword(config, mainPassword)
+      if (!checked.ok) throw new Error('Wrong main password.')
+      authKey = extractAuthKey(checked.value)
+      if (!authKey) return { needPassword: true, mainPasswordExists, awaitingUnlock: true }
+    } else {
+      throw new Error(`Sign-in response had no credential: ${JSON.stringify(data)}`)
+    }
+  }
+
+  if (mainPassword) {
+    const checked = await checkMainPassword(config, mainPassword)
+    if (!checked.ok) throw new Error('Wrong main password.')
+  }
+  const unlock = await attemptUnlock(config, authKey)
+  if (!unlock.ok) {
+    const requiresPassword = /requires_password/.test(unlock.error ?? '')
+    if (requiresPassword) {
+      return { needPassword: true, mainPasswordExists, signedIn: true }
+    }
+    throw new Error(unlock.error ?? 'Sign-in succeeded but the device did not unlock.')
+  }
+  persistAuthKey(authKey)
+  return {
+    ok: true,
+    state: unlock.value?.data_state ?? 'unlocked',
+    mainPasswordExists,
+    user: unlock.value?.user_info ?? null,
+  }
+}
+
+async function unlock(config, { mainPassword } = {}) {
+  const { authKey } = resolveConnection(config)
+  if (!authKey) throw new Error('No device credential is configured. Sign in with your Tiiny account first.')
+  if (!mainPassword) throw new Error('The main password is required to unlock the device.')
+  const checked = await checkMainPassword(config, mainPassword)
+  if (!checked.ok) throw new Error('Wrong main password.')
+  const result = await attemptUnlock(config, authKey)
+  if (!result.ok) throw new Error(result.error ?? 'Device did not unlock.')
+  return {
+    ok: true,
+    state: result.value?.data_state ?? 'unlocked',
+    user: result.value?.user_info ?? null,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Model loading for conversation model switches
+// ---------------------------------------------------------------------------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** Running/pending instances plus the device's NPU budget, in one read. */
+async function deviceModelState(config) {
+  const [running, npu] = await Promise.all([
+    api(config, '/api/v1/models/running'),
+    settle(api(config, '/api/v1/models/npu/status')),
+  ])
+  const instances = [
+    ...(running?.instances?.running ?? []),
+    ...(running?.instances?.pending ?? []),
+  ]
+  return {
+    runningIds: running?.running ?? [],
+    pendingIds: running?.pending ?? [],
+    instances,
+    npu: npu.ok ? npu.value : null,
+  }
+}
+
+function instanceOf(state, model) {
+  return state.instances.find((i) => i.model_id === model || i.fullname === model) ?? null
+}
+
+/** Loaded models a user may unload to make room, richest metadata first. */
+function unloadCandidates(state, installed, exclude) {
+  return state.instances
+    .filter((i) => i.status === 'running' && i.model_id !== exclude)
+    .map((i) => {
+      const meta = installed.find((m) => m.model_id === i.model_id) ?? {}
+      return {
+        model_id: i.model_id,
+        display_name: i.display_name ?? meta.display_name ?? i.model_id,
+        type: i.type ?? meta.type ?? null,
+        npu_usage: i.npu_usage ?? meta.npu_usage ?? null,
+        active_request_count: i.active_request_count ?? 0,
+        capabilities: i.capabilities ?? meta.capabilities ?? [],
+      }
+    })
+}
+
+/** Poll until the model reports running, fails, or the wait runs out. */
+async function waitForModelRunning(config, model, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs
+  const appearedBy = Date.now() + 20000
+  let state = await deviceModelState(config)
+  while (Date.now() < deadline) {
+    const instance = instanceOf(state, model)
+    if (instance?.status === 'running' && (instance.progress == null || instance.progress >= 100)) {
+      return { ok: true, state, instance }
+    }
+    if (instance && /fail|error|cancel/i.test(String(instance.status ?? ''))) {
+      return { ok: false, state, error: instance.error ?? `The device reported "${instance.status}" while loading ${model}.` }
+    }
+    if (!instance && Date.now() > appearedBy) {
+      return { ok: false, state, error: `The device accepted the request but never started loading ${model}.` }
+    }
+    await sleep(1500)
+    state = await deviceModelState(config)
+  }
+  return { ok: false, state, error: `Timed out waiting for ${model} to finish loading.` }
+}
+
+/**
+ * Make sure a model is loaded on the device, for a conversation model switch.
+ * Optionally unload the given models first to free NPU room. Returns either
+ * `ready`, or `needs-room` with the loaded models the user can unload.
+ */
+async function ensureModelLoaded(config, model, unload = []) {
+  if (!model) throw new Error('model is required')
+  const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+  const meta = installed.find((m) => m.model_id === model || m.fullname === model)
+  if (!meta) {
+    return { state: 'error', model, error: `${model} is not downloaded on the device. Download it from Settings → Tiiny first.` }
+  }
+
+  for (const id of unload) {
+    if (id === model) continue
+    await api(config, `/api/v1/models/${encodeURIComponent(id)}/stop`, { method: 'POST' })
+  }
+  if (unload.length > 0) {
+    const deadline = Date.now() + 30000
+    let state = await deviceModelState(config)
+    while (Date.now() < deadline && unload.some((id) => state.runningIds.includes(id) || state.pendingIds.includes(id))) {
+      await sleep(1000)
+      state = await deviceModelState(config)
+    }
+  }
+
+  const before = await deviceModelState(config)
+  if (before.runningIds.includes(model) && instanceOf(before, model)?.status === 'running') {
+    return {
+      state: 'ready',
+      model,
+      displayName: meta.display_name ?? model,
+      alreadyRunning: true,
+      running: unloadCandidates(before, installed, model),
+      npu: before.npu,
+    }
+  }
+
+  let startError = null
+  try {
+    await api(config, `/api/v1/models/${encodeURIComponent(model)}/start`, { method: 'POST' })
+  } catch (error) {
+    startError = String(error?.message ?? error)
+  }
+
+  const waited = startError
+    ? { ok: false, state: await deviceModelState(config), error: startError }
+    : await waitForModelRunning(config, model)
+
+  if (waited.ok) {
+    const evicted = before.runningIds.filter((id) => id !== model && !waited.state.runningIds.includes(id))
+    return {
+      state: 'ready',
+      model,
+      displayName: meta.display_name ?? model,
+      evicted,
+      running: unloadCandidates(waited.state, installed, model),
+      npu: waited.state.npu,
+    }
+  }
+
+  const state = waited.state ?? before
+  return {
+    state: 'needs-room',
+    model,
+    displayName: meta.display_name ?? model,
+    error: waited.error,
+    requiredNpu: meta.npu_usage ?? null,
+    availableNpu: state.npu?.npu_available ?? null,
+    running: unloadCandidates(state, installed, model),
+    npu: state.npu,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Image generation and editing on the device's image models
+// ---------------------------------------------------------------------------
+
+const IMAGE_CALL_TIMEOUT_MS = 300000
+const IMAGE_HEALTH_FILE = join(homedir(), '.local', 'tiiny', 'image-model-health.json')
+const IMAGE_HEALTH_TTL_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Read the failure ledger, dropping entries older than the TTL.
+ *
+ * Without pruning the file grew by one entry per broken model forever, and a
+ * stale entry kept a model that had since recovered ranked last.
+ */
+function readImageHealth() {
+  let stored
+  try {
+    stored = JSON.parse(readFileSync(IMAGE_HEALTH_FILE, 'utf8'))
+  } catch {
+    return {}
+  }
+  if (stored === null || typeof stored !== 'object' || Array.isArray(stored)) return {}
+  const now = Date.now()
+  const live = {}
+  let dropped = false
+  for (const [model, entry] of Object.entries(stored)) {
+    const at = Number(entry?.at)
+    if (!Number.isFinite(at) || now - at >= IMAGE_HEALTH_TTL_MS) {
+      dropped = true
+      continue
+    }
+    live[model] = entry
+  }
+  if (dropped) {
+    try {
+      if (Object.keys(live).length === 0) rmSync(IMAGE_HEALTH_FILE, { force: true })
+      else writeFileSync(IMAGE_HEALTH_FILE, JSON.stringify(live, null, 2))
+    } catch { /* best effort */ }
+  }
+  return live
+}
+
+/** Remember device-side (5xx) image failures so auto mode stops retrying broken models. */
+function recordImageFailure(model, error) {
+  const message = String(error?.message ?? error)
+  if (!/failed \(5\d\d\)/.test(message)) return
+  const health = readImageHealth()
+  health[model] = { at: Date.now(), error: message.slice(0, 200) }
+  try {
+    mkdirSync(dirname(IMAGE_HEALTH_FILE), { recursive: true })
+    writeFileSync(IMAGE_HEALTH_FILE, JSON.stringify(health, null, 2))
+  } catch { /* best effort */ }
+}
+
+function isImageModel(meta) {
+  return (meta.capabilities ?? []).includes('image') || meta.type === 'Text-to-Image'
+}
+
+function supportsImageEditing(meta) {
+  return (meta.supported ?? []).includes('Image Editing')
+}
+
+/**
+ * Image model candidates: healthy running models first, then healthy installed
+ * models, then models with a recent device-side failure (still tried when they
+ * are the only option).
+ */
+async function imageModelCandidates(config, { edit = false } = {}) {
+  const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+  const state = await deviceModelState(config)
+  let candidates = installed.filter(isImageModel)
+  if (edit) candidates = candidates.filter(supportsImageEditing)
+  const health = readImageHealth()
+  const suspect = (m) => health[m.model_id] !== undefined && Date.now() - health[m.model_id].at < IMAGE_HEALTH_TTL_MS
+  const healthy = candidates.filter((m) => !suspect(m))
+  const broken = candidates.filter(suspect)
+  const rank = (list) => [
+    ...list.filter((m) => state.runningIds.includes(m.model_id)),
+    ...list.filter((m) => !state.runningIds.includes(m.model_id)),
+  ]
+  return [...rank(healthy), ...rank(broken)]
+}
+
+/**
+ * Loading an image model can evict the conversation's own chat model. Put it
+ * back after the image operation so the conversation keeps working.
+ */
+async function restoreChatModel(config, exec) {
+  try {
+    if (!exec?.agent) return null
+    const routed = exec.agent.session.requestHeader()?.config
+    const provider = routed?.provider ?? exec.agent.options.provider
+    const model = routed?.model ?? exec.agent.options.model
+    if (provider !== 'tiiny' || !model) return null
+    const state = await deviceModelState(config)
+    if (state.runningIds.includes(model)) return null
+    let restored = await ensureModelLoaded(config, model)
+    if (restored.state !== 'ready') {
+      // The device can stall starting the chat model beside a loaded image
+      // model. The image work is already done, so unload image models (never
+      // other chat models) and retry.
+      const imageIds = (restored.running ?? [])
+        .filter((r) => (r.capabilities ?? []).includes('image') || /image/i.test(r.type ?? ''))
+        .map((r) => r.model_id)
+      if (imageIds.length > 0) restored = await ensureModelLoaded(config, model, imageIds)
+    }
+    return restored.state === 'ready' ? `Reloaded ${model} for the conversation after the image load.` : null
+  } catch {
+    return null
+  }
+}
+
+function sniffImageMediaType(bytes) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  const head = Buffer.from(bytes.subarray(0, 12)).toString('latin1')
+  if (head.startsWith('GIF87a') || head.startsWith('GIF89a')) return 'image/gif'
+  if (head.startsWith('RIFF') && head.slice(8, 12) === 'WEBP') return 'image/webp'
+  return null
+}
+
+/** Multipart form-data: plain fields plus named binary files. */
+function multipartForm(fields, files = []) {
+  const boundary = `----tiiny${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`
+  const parts = []
+  for (const [name, value] of Object.entries(fields)) {
+    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`))
+  }
+  for (const file of files) {
+    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${file.name}"\r\nContent-Type: ${file.mediaType}\r\n\r\n`))
+    parts.push(file.data)
+    parts.push(Buffer.from('\r\n'))
+  }
+  parts.push(Buffer.from(`--${boundary}--\r\n`))
+  return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` }
+}
+
+/** The device's edits endpoint takes multipart form-data, not JSON data URLs. */
+function multipartImageBody(fields, file) {
+  return multipartForm(fields, [{ ...file, field: 'image' }])
+}
+
+/** Decode the OpenAI-style images response into raw bytes. */
+function imageBytesFromResponse(body) {
+  const item = body?.data?.[0]
+  const b64 = item?.b64_json ?? item?.b64 ?? null
+  if (!b64) throw new Error(`The device returned no image data: ${JSON.stringify(body).slice(0, 200)}`)
+  return Buffer.from(b64, 'base64')
+}
+
+/**
+ * Run one image operation: pick a model (explicit or auto), load it through the
+ * same ensure flow the UI uses, and call the device's OpenAI-compatible images
+ * API. In auto mode a failing model falls through to the next candidate.
+ */
+async function runImageOperation(config, { edit = false, model = null, signal, makeBody, exec, editFile, onProgress }) {
+  let candidates
+  if (model) {
+    const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+    const meta = installed.find((m) => m.model_id === model || m.fullname === model)
+    if (!meta) throw new Error(`${model} is not downloaded on the device.`)
+    if (!isImageModel(meta)) throw new Error(`${model} is not an image model.`)
+    if (edit && !supportsImageEditing(meta)) throw new Error(`${model} does not support image editing.`)
+    candidates = [meta]
+  } else {
+    candidates = await imageModelCandidates(config, { edit })
+    if (candidates.length === 0) {
+      throw new Error(edit
+        ? 'No image-editing model is downloaded on the device. Install one (for example Qwen/Qwen-Image-2.1) from Settings → Tiiny.'
+        : 'No image model is downloaded on the device. Install one from Settings → Tiiny.')
+    }
+  }
+
+  const notes = []
+  const failures = []
+  for (const meta of candidates) {
+    if (signal?.aborted) throw new Error('aborted')
+    onProgress?.({ line: `preparing ${meta.display_name ?? meta.model_id}` })
+    const loaded = await ensureModelLoaded(config, meta.model_id)
+    if (loaded.state !== 'ready') {
+      const room = (loaded.running ?? []).map((r) => `${r.display_name} (${r.npu_usage ?? '?'}% NPU)`).join(', ')
+      failures.push(`${meta.model_id}: ${loaded.error ?? 'could not be loaded'}${room ? ` — loaded models: ${room}` : ''}`)
+      if (model) break
+      continue
+    }
+    if (loaded.evicted?.length) notes.push(`The device unloaded ${loaded.evicted.join(', ')} to make room for ${meta.model_id}.`)
+    try {
+      const fields = await makeBody(meta.model_id)
+      const multipart = edit ? multipartImageBody(fields, editFile) : null
+      onProgress?.({ line: `${edit ? 'editing' : 'generating'} with ${meta.display_name ?? meta.model_id} (usually under a minute)` })
+      const response = await call(config, edit ? '/v1/images/edits' : '/v1/images/generations', {
+        method: 'POST',
+        host: 'openai.api.tiiny',
+        body: multipart ? multipart.body : fields,
+        ...(multipart ? { headers: { 'Content-Type': multipart.contentType } } : {}),
+        timeoutMs: IMAGE_CALL_TIMEOUT_MS,
+        signal,
+      })
+      const bytes = imageBytesFromResponse(response)
+      const mediaType = sniffImageMediaType(bytes)
+      if (!mediaType) throw new Error('The device returned bytes that are not a PNG/JPEG/WebP/GIF image.')
+      onProgress?.({ line: 'saving image' })
+      const restoreNote = await restoreChatModel(config, exec)
+      if (restoreNote) notes.push(restoreNote)
+      return { bytes, mediaType, model: meta.model_id, notes }
+    } catch (error) {
+      recordImageFailure(meta.model_id, error)
+      failures.push(`${meta.model_id}: ${error?.message ?? error}`)
+      if (model) break
+    }
+  }
+  await restoreChatModel(config, exec)
+  throw new Error(`Image ${edit ? 'edit' : 'generation'} failed. ${failures.join(' | ')}`)
+}
+
+/** Whether the calling conversation's model route can view image results. */
+async function routeSeesImages(ctx, exec) {
+  try {
+    const routed = exec.agent?.session.requestHeader()?.config
+    const provider = routed?.provider ?? exec.agent?.options.provider
+    const model = routed?.model ?? exec.agent?.options.model
+    const llm = ctx.get('llm')
+    if (!provider || !model || !llm) return false
+    const info = await llm.resolveModelInfo(provider, model, exec.signal)
+    return (info.inputModalities ?? []).includes('image')
+  } catch {
+    return false
+  }
+}
+
+const IMAGE_MEDIA_EXTENSIONS = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' }
+
+/** Deliver a finished background image as a follow-up message the user sees. */
+async function notifyBackgroundImage(ctx, exec, image, caption) {
+  if (!image) return
+  try {
+    const agent = ctx.get('agents')?.get(exec.agent?.id)
+    if (!agent) return
+    agent.followup({
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: caption }, { type: 'image', attachment: image }],
+      source: { kind: 'user' },
+    })
+  } catch { /* best effort */ }
+}
+
+/** Save the image under the session working directory and commit it as an attachment. */
+async function finishImage(ctx, exec, result, { prompt, savePath, label, background = false }) {
+  if (!exec.agent) throw new Error('The Tiiny image tools require an agent session.')
+  const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const extension = IMAGE_MEDIA_EXTENSIONS[result.mediaType] ?? '.png'
+  const target = savePath
+    ? resolve(cwd, String(savePath))
+    : join(cwd, 'tiiny-images', `tiiny-${label}-${stamp}${extension}`)
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, result.bytes)
+
+  const notes = [...result.notes]
+  let image = null
+  const attachments = ctx.get('attachments')
+  if (attachments) {
+    try {
+      const ref = await attachments.saveImage({ data: result.bytes, mediaType: result.mediaType, name: basename(target) })
+      image = {
+        attachmentId: ref.attachmentId,
+        mediaType: ref.mediaType,
+        bytes: ref.bytes,
+        width: ref.width,
+        height: ref.height,
+        ...(ref.name === undefined ? {} : { name: ref.name }),
+      }
+    } catch (error) {
+      notes.push(`The image was saved to disk but could not be attached for viewing: ${error?.message ?? error}`)
+    }
+  } else {
+    notes.push('No attachment service is mounted; the image is saved to disk only.')
+  }
+  const includeImage = image !== null && await routeSeesImages(ctx, exec)
+  // Append the image to the conversation itself, after the tool result. Tool
+  // rows fold into the collapsible work-details group, but a logged user-role
+  // image message renders inline in every client, independent of plugin UI.
+  const caption = `Tiiny image (${result.model}): ${target}`
+  if (image !== null) {
+    if (background) await notifyBackgroundImage(ctx, exec, image, caption)
+    else if (typeof exec.deferContext === 'function') {
+      exec.deferContext({
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: caption }, { type: 'image', attachment: image }],
+        source: { kind: 'user' },
+      })
+    }
+  }
+  return {
+    status: 'completed',
+    path: target,
+    model: result.model,
+    prompt,
+    includeImage,
+    notes,
+    ...(image === null ? {} : { image }),
+  }
+}
+
+function imageResultSchema() {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['status', 'notes'],
+    properties: {
+      status: { type: 'string', description: '"running" for a background job, otherwise "completed".' },
+      jobId: { type: 'string', description: 'Background job id, when the run is asynchronous.' },
+      path: { type: 'string', description: 'Absolute path of the saved image file.' },
+      model: { type: 'string', description: 'Device model that produced the image.' },
+      prompt: { type: 'string' },
+      includeImage: { type: 'boolean', description: 'Whether the image itself rides the result for image-capable routes.' },
+      notes: { type: 'array', items: { type: 'string' } },
+      image: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['attachmentId', 'mediaType', 'bytes', 'width', 'height'],
+        properties: {
+          attachmentId: { type: 'string' },
+          mediaType: { type: 'string' },
+          bytes: { type: 'integer' },
+          width: { type: 'integer' },
+          height: { type: 'integer' },
+          name: { type: 'string' },
+        },
+      },
+    },
+  }
+}
+
+function renderImageResult(value) {
+  if (value.status === 'running') {
+    return [{
+      type: 'text',
+      text: [
+        `<job>${value.jobId}</job>`,
+        '<status>running</status>',
+        '<content>The image is being generated in the background. The conversation is free; progress and ETA appear in the conversation card and the Jobs list, and the finished image is posted here automatically.</content>',
+        ...(value.notes ?? []).map((note) => `<note>${note}</note>`),
+      ].join('\n'),
+    }]
+  }
+  const lines = [`<path>${value.path}</path>`, '<type>image</type>', `<model>${value.model}</model>`]
+  if (value.image) {
+    lines.push(`<content>${value.image.mediaType} image, ${value.image.width}x${value.image.height} px, ${value.image.bytes} bytes</content>`)
+  }
+  for (const note of value.notes ?? []) lines.push(`<note>${note}</note>`)
+  if (value.image && !value.includeImage) {
+    lines.push('<note>The current model route cannot view images; the file is saved at the path above.</note>')
+  }
+  const blocks = [{ type: 'text', text: lines.join('\n') }]
+  if (value.includeImage && value.image) blocks.push({ type: 'image', attachment: value.image })
+  return blocks
+}
+
+// ---------------------------------------------------------------------------
+// Image-to-3D (Hunyuan3D): staged task pipeline on the model instance port
+// ---------------------------------------------------------------------------
+
+const HUNYUAN_STAGE_TIMEOUT_MS = 20 * 60 * 1000
+
+/** The running instance port of the device's image-to-3D model, loading it if needed. */
+async function hunyuanInstance(config, signal) {
+  const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+  const candidates = installed.filter((m) => m.type === 'Image-to-3D')
+  if (candidates.length === 0) throw new Error('No image-to-3D model is downloaded on the device. Install Tencent/Hunyuan3d-2.1 from Settings → Tiiny.')
+  const state = await deviceModelState(config)
+  const meta = candidates.find((m) => state.runningIds.includes(m.model_id)) ?? candidates[0]
+  const loaded = await ensureModelLoaded(config, meta.model_id)
+  if (loaded.state !== 'ready') throw new Error(`Could not load ${meta.model_id}: ${loaded.error ?? 'unknown error'}`)
+  const after = await deviceModelState(config)
+  const instance = after.instances.find((i) => i.model_id === meta.model_id && i.status === 'running')
+  if (!instance?.port) throw new Error(`The device reports no running instance port for ${meta.model_id}.`)
+  return { model: meta.model_id, port: instance.port, evicted: loaded.evicted ?? [] }
+}
+
+function hunyuanCall(config, port, path, options = {}) {
+  return call(config, path, { ...options, port, auth: false, timeoutMs: options.timeoutMs ?? 60000 })
+}
+
+/** Submit one pipeline stage and wait for it, returning its artifacts. */
+async function hunyuanStage(config, port, { stage, files = [], refs = {}, params: stageParams = {}, signal, onProgress, index = 1, total = 1 }) {
+  const form = multipartForm({
+    stage,
+    params: JSON.stringify(stageParams),
+    input_refs: JSON.stringify(refs),
+  }, files)
+  onProgress?.({ line: `${stage} queued · stage ${index}/${total}`, stage, index, total, percent: 0, eta: null })
+  let submitted
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      submitted = await hunyuanCall(config, port, '/v1/tasks', {
+        method: 'POST',
+        body: form.body,
+        headers: { 'Content-Type': form.contentType },
+        signal,
+      })
+      break
+    } catch (error) {
+      const busy = /\(429\)|SERVER_BUSY|service is busy/i.test(String(error?.message ?? error))
+      if (!busy || attempt >= 120 || signal?.aborted) throw error
+      onProgress?.({ line: `${stage}: waiting for the 3D service to free up · stage ${index}/${total}`, stage, index, total, percent: 0, eta: null })
+      await sleep(5000)
+    }
+  }
+  const taskId = submitted?.data?.task_id
+  if (!taskId) throw new Error(`Hunyuan3D ${stage} submit returned no task id: ${JSON.stringify(submitted).slice(0, 200)}`)
+  return await pollDeviceTask(config, port, taskId, { stage, index, total, onProgress, signal })
+}
+
+/** Grayscale mean and standard deviation of an image, in 0..1. */
+async function imageStats(path) {
+  const out = await runMedia('magick', [path, '-colorspace', 'Gray', '-format', '%[fx:mean] %[fx:standard_deviation]', 'info:'])
+  const [mean, sd] = out.trim().split(/\s+/).map(Number)
+  return { mean: Number.isFinite(mean) ? mean : 0, sd: Number.isFinite(sd) ? sd : 0 }
+}
+
+/** Alpha coverage (0..1) of an image, used to judge whether isolation removed anything. */
+async function alphaCoverage(path) {
+  const out = await runMedia('magick', [path, '-alpha', 'on', '-format', '%[fx:mean.a]', 'info:'])
+  const value = Number(out.trim())
+  return Number.isFinite(value) ? value : 1
+}
+
+/**
+ * Normalize an image for the 3D model: auto-orient, cap the long side, and
+ * raise low contrast to a usable range.
+ */
+async function normalizeFor3D(dir, sourcePath, { maxSide = 1024, minContrast = 0.16 } = {}) {
+  const before = await imageStats(sourcePath)
+  const dimsBefore = await pngSize(sourcePath)
+  const output = join(dir, 'normalized.png')
+  const args = [sourcePath, '-auto-orient', '-resize', `${maxSide}x${maxSide}>`]
+  const boost = before.sd < minContrast
+  if (boost) args.push('-auto-level', '-sigmoidal-contrast', '3,50%')
+  args.push('-colorspace', 'sRGB', '-strip', output)
+  await runMedia('magick', args)
+  const after = await imageStats(output)
+  const dimsAfter = await pngSize(output)
+  const resized = dimsBefore.width !== dimsAfter.width || dimsBefore.height !== dimsAfter.height
+  return { path: output, before, after, boosted: boost, resized, size: dimsAfter }
+}
+
+/** Local fallback isolation: remove a near-uniform border color, then flatten on white. */
+async function isolateLocally(dir, inputPath) {
+  const fuzzed = join(dir, 'isolated.png')
+  // Flood from all four corners: a single 0,0 flood leaves any other corner's
+  // background intact when the border is not perfectly uniform.
+  await runMedia('magick', [
+    inputPath, '-alpha', 'on', '-bordercolor', 'white', '-border', '1',
+    '-fuzz', '14%', '-fill', 'none',
+    ...['0,0', '%[fx:w-1],0', '0,%[fx:h-1]', '%[fx:w-1],%[fx:h-1]'].flatMap((point) => ['-draw', `color ${point} floodfill`]),
+    '-shave', '1x1', '-trim', '+repage',
+    '-background', 'white', '-alpha', 'remove', '-alpha', 'off',
+    '-resize', '1024x1024>', '-colorspace', 'sRGB', fuzzed,
+  ])
+  return fuzzed
+}
+
+/**
+ * Mandatory pre-passes before the 3D stages: contrast normalization, then
+ * subject isolation (device background stage, local fallback), then a square
+ * white matte. Returns prepared PNG bytes plus notes describing what changed.
+ */
+async function prepare3DInput(config, port, dir, { image, mediaType, name, signal, onProgress }) {
+  const notes = []
+  const sourcePath = join(dir, 'source.png')
+  writeFileSync(sourcePath, image)
+
+  const normalized = await normalizeFor3D(dir, sourcePath)
+  notes.push(
+    `Contrast normalized: σ ${normalized.before.sd.toFixed(2)} → ${normalized.after.sd.toFixed(2)}`
+    + `${normalized.boosted ? ' (auto-level + sigmoidal contrast)' : ' (already adequate)'}.`,
+  )
+
+  let subjectPath = normalized.path
+  let isolatedBy = null
+  try {
+    const background = await hunyuanStage(config, port, {
+      stage: 'background',
+      files: [{ field: 'image', name: 'normalized.png', mediaType: 'image/png', data: readFileSync(normalized.path) }],
+      params: { return_mask: true },
+      signal,
+      onProgress,
+      index: 1,
+      total: 4,
+    })
+    const cut = background.artifacts.find((a) => /image|background|rgba|cutout/i.test(a.artifact_type ?? '') || /\.png$/i.test(a.filename ?? ''))
+    const mask = background.artifacts.find((a) => /mask/i.test(a.artifact_type ?? '') || /mask/i.test(a.filename ?? ''))
+    if (cut) {
+      const download = await call(config, `/v1/tasks/${background.taskId}/artifacts/${cut.artifact_id}`, {
+        port, auth: false, raw: true, timeoutMs: 60000, signal,
+      })
+      if (Buffer.isBuffer(download) && download.length > 0 && sniffImageMediaType(download)) {
+        const path = join(dir, 'cutout.png')
+        writeFileSync(path, download)
+        subjectPath = path
+        isolatedBy = 'device background stage'
+      }
+    } else if (mask) {
+      const download = await call(config, `/v1/tasks/${background.taskId}/artifacts/${mask.artifact_id}`, {
+        port, auth: false, raw: true, timeoutMs: 60000, signal,
+      })
+      if (Buffer.isBuffer(download) && download.length > 0 && sniffImageMediaType(download)) {
+        const maskPath = join(dir, 'mask.png')
+        const cutPath = join(dir, 'cutout.png')
+        writeFileSync(maskPath, download)
+        // Use the mask as the alpha channel of the normalized image.
+        await runMedia('magick', [
+          normalized.path, maskPath,
+          '-alpha', 'off', '-compose', 'copy_opacity', '-composite',
+          '-background', 'white', '-alpha', 'remove', '-alpha', 'off', cutPath,
+        ])
+        subjectPath = cutPath
+        isolatedBy = 'device background mask'
+      }
+    }
+  } catch (error) {
+    notes.push(`Device background isolation unavailable (${String(error?.message ?? error).slice(0, 90)}); used local isolation.`)
+  }
+
+  if (isolatedBy === null) {
+    const fallback = await isolateLocally(dir, normalized.path)
+    const coverage = await alphaCoverage(fallback)
+    subjectPath = fallback
+    isolatedBy = 'local border flood-fill'
+    notes.push(`Subject isolated locally (retained ${Math.round(coverage * 100)}% of the frame).`)
+  } else {
+    notes.push(`Subject isolated by the ${isolatedBy}.`)
+  }
+
+  // Square white matte so the model sees a centered subject with neutral edges.
+  const finalPath = join(dir, 'prepared.png')
+  await runMedia('magick', [
+    subjectPath,
+    '-resize', '1024x1024>',
+    '-background', 'white', '-gravity', 'center', '-extent', '1024x1024',
+    '-colorspace', 'sRGB', '-strip', finalPath,
+  ])
+  const stats = await imageStats(finalPath)
+  notes.push(`Prepared input: 1024×1024 white matte, final contrast σ ${stats.sd.toFixed(2)}.`)
+  return { data: readFileSync(finalPath), mediaType: 'image/png', name: 'prepared.png', notes }
+}
+
+function artifactRef(taskId, artifact) {
+  return { task_id: taskId, artifact_id: artifact.artifact_id }
+}
+
+function pickArtifact(artifacts, type) {
+  return artifacts.find((a) => a.artifact_type === type) ?? null
+}
+
+/**
+ * Run the full image-to-3D pipeline: shape → texture → export, and download the
+ * painted GLB. Returns the mesh bytes plus per-stage task ids for provenance.
+ */
+async function runImageTo3D(config, { image, mediaType, name, quality, signal, onProgress, preprocess = true }) {
+  const { model, port, evicted } = await hunyuanInstance(config, signal)
+  const notes = []
+  if (evicted.length) notes.push(`The device unloaded ${evicted.join(', ')} to make room for ${model}.`)
+  const stageParams = quality ? { inference_quality: quality, asset_quality: quality } : {}
+
+  const dir = mediaTemp()
+  let prepared
+  try {
+    if (preprocess) {
+      onProgress?.({ line: 'preparing image · stage 1/4', stage: 'prepare', index: 1, total: 4, percent: 0, eta: null })
+      prepared = await prepare3DInput(config, port, dir, { image, mediaType, name, signal, onProgress })
+      notes.push(...prepared.notes)
+    } else {
+      prepared = { data: image, mediaType, name }
+      onProgress?.({ line: 'shape queued · stage 1/3', stage: 'shape', index: 1, total: 3, percent: 0, eta: null })
+    }
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true })
+    throw error
+  }
+
+  const imageFile = { field: 'image', name: prepared.name ?? name, mediaType: prepared.mediaType, data: prepared.data }
+  const total = preprocess ? 4 : 3
+  const offset = preprocess ? 1 : 0
+
+  const shape = await hunyuanStage(config, port, { stage: 'shape', files: [imageFile], params: stageParams, signal, onProgress, index: 1 + offset, total })
+  const shapeMesh = pickArtifact(shape.artifacts, 'shape')
+  if (!shapeMesh) throw new Error('Hunyuan3D shape stage produced no mesh artifact.')
+
+  const texture = await hunyuanStage(config, port, {
+    stage: 'texture',
+    files: [imageFile],
+    refs: { mesh: artifactRef(shape.taskId, shapeMesh) },
+    params: stageParams,
+    signal,
+    onProgress,
+    index: 2 + offset,
+    total,
+  })
+  const material = pickArtifact(texture.artifacts, 'material')
+  if (!material) throw new Error('Hunyuan3D texture stage produced no material artifact.')
+
+  const exported = await hunyuanStage(config, port, {
+    stage: 'export',
+    refs: {
+      material_artifact: artifactRef(texture.taskId, material),
+      mesh_glb: artifactRef(shape.taskId, shapeMesh),
+    },
+    params: stageParams,
+    signal,
+    onProgress,
+    index: 3 + offset,
+    total,
+  })
+  const painted = pickArtifact(exported.artifacts, 'mesh_glb')
+  if (!painted) throw new Error('Hunyuan3D export stage produced no GLB artifact.')
+
+  const download = await hunyuanCall(config, port, `/v1/tasks/${exported.taskId}/artifacts/${painted.artifact_id}`, {
+    raw: true,
+    timeoutMs: 120000,
+    signal,
+  })
+  if (!Buffer.isBuffer(download) || download.length === 0) throw new Error('Hunyuan3D export download returned no bytes.')
+  rmSync(dir, { recursive: true, force: true })
+  return { bytes: download, model, filename: painted.filename ?? 'painted.glb', notes }
+}
+
+// ---------------------------------------------------------------------------
+// Voice: described-voice and cloned-voice speech on the device's speech models
+// ---------------------------------------------------------------------------
+//
+// The device serves every running speech model through one OpenAI-compatible
+// front door, `POST /v1/audio/speech` on the management port (Host:
+// openai.api.tiiny): `{model, input, voice, instructions?, speed?,
+// response_format?}` answered with raw audio bytes. Which TTS models are
+// running is read from `GET /v1/models`, a list of the running instances whose
+// `supported` lists say which voice-control modes the build can do
+// (`Voice Design`, `Voice Clone`).
+//
+// Voice control modes the device exposes:
+//   design    — a natural-language description of the voice (no reference)
+//   instruct  — a natural-language style instruction on a preset voice
+//   clone     — a reference audio clip
+//   custom    — a preset/speaker name
+// A described voice is synthesized once and kept at
+// <voices>/<slug>/{reference.wav,voice.json}. Later calls name it
+// instead of describing it again (either as `voice` or as the clone reference),
+// which keeps a character's voice identical across sessions.
+
+const SPEECH_CALL_TIMEOUT_MS = 10 * 60 * 1000
+// Where learned voices live. A voice is a learned artifact, so by default it
+// belongs with the work that produced it: the session workspace's
+// `tiiny-voices/` directory. A user-wide library is opt-in through
+// `config.voicesDir` or TIINY_VOICES_DIR, because under the harness file
+// sandbox the rest of ~/.local is read-only and a save there fails.
+const VOICES_DIR = (process.env.TIINY_VOICES_DIR && process.env.TIINY_VOICES_DIR.trim())
+  ? resolve(process.env.TIINY_VOICES_DIR.trim())
+  : null
+const VOICE_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/
+const AUDIO_MEDIA_EXTENSIONS = { 'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/wave': '.wav', 'audio/mpeg': '.mp3', 'audio/mp3': '.mp3', 'audio/mp4': '.m4a', 'audio/aac': '.m4a', 'audio/flac': '.flac', 'audio/ogg': '.ogg', 'audio/opus': '.opus', 'audio/webm': '.webm' }
+const AUDIO_RESPONSE_FORMATS = { wav: 'audio/wav', mp3: 'audio/mpeg', flac: 'audio/flac', ogg: 'audio/ogg', opus: 'audio/opus', aac: 'audio/mp4', m4a: 'audio/mp4', pcm: 'audio/pcm' }
+
+/** Mode weights: lower wins when several models fit, so cloning beats designing a fresh voice. */
+const VOICE_MODES = {
+  clone: { capability: 'Voice Clone', weight: 1 },
+  design: { capability: 'Voice Design', weight: 2 },
+  instruct: { capability: 'Custom Voice', weight: 3 },
+  preset: { capability: 'Custom Voice', weight: 4 },
+}
+
+function normalizeVoiceName(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9_-]/g, '').replace(/-+/g, '-').slice(0, 64)
+}
+
+function speechModes(meta) {
+  const supported = (meta?.supported ?? []).map((item) => String(item).toLowerCase())
+  const modes = []
+  if (supported.includes('voice clone')) modes.push('clone')
+  if (supported.includes('voice design')) modes.push('design')
+  if (supported.includes('custom voice')) modes.push('instruct', 'preset')
+  return modes
+}
+
+/**
+ * Running speech instances, read from the management API's running list (each
+ * running model on the device owns a port), so the caller talks to a model
+ * instance directly. The voice-control modes come from the instance's own
+ * `/v1/models` configuration, which is what the runtime enforces.
+ */
+async function speechInstances(config, signal) {
+  const running = await api(config, '/api/v1/models/running', { signal })
+  const list = Array.isArray(running?.instances?.running) ? running.instances.running : []
+  const rows = []
+  for (const instance of list) {
+    if (!instance?.port || instance.status !== 'running') continue
+    let configuration = null
+    try {
+      configuration = await call(config, '/v1/models', { port: instance.port, auth: false, signal, timeoutMs: 8000 })
+    } catch { /* a model that does not answer is simply not usable */ }
+    if (!configuration) continue
+    const supported = instance.supported ?? []
+    const modelConfig = configuration.model_config ?? {}
+    // A device can run several variants of one model id (design, clone, preset)
+    // under the same catalog entry, so capability comes from the instance's own
+    // configuration, mapped onto the modes this tool drives.
+    const runtime = Array.isArray(configuration.capabilities) ? configuration.capabilities : []
+    const nativeType = String(modelConfig.type ?? '')
+    const has = (capability) => runtime.includes(capability)
+    let modes = []
+    if (nativeType === 'voice_design' || has('voice_design')) modes = ['design']
+    else if (nativeType === 'voice_clone' || has('voice_clone')) modes = ['clone']
+    else if (nativeType === 'custom_voice' || has('custom_voice')) modes = ['custom_voice']
+    else if (has('instruct') || modelConfig.support_instruct) modes = ['instruct']
+    const isSpeech = (instance.capabilities ?? []).includes('voice')
+      || /speech|tts/i.test(instance.type ?? '')
+      || instance.output === 'Audio'
+      || Boolean(configuration.audio_config)
+    if (!isSpeech) continue
+    // The runtime's own model id is what `/v1/audio/speech` requires as `model`.
+    const runtimeId = modelConfig.id ?? configuration.openai_compatible_models?.[0] ?? instance.model_id
+    // One catalog id can back several instances; each needs its own row.
+    const id = list.filter((other) => other.model_id === instance.model_id).length > 1
+      ? `${instance.model_id} (${modes[0] ?? (nativeType || 'port ' + instance.port)})`
+      : instance.model_id
+    rows.push({
+      id,
+      model_id: instance.model_id,
+      runtimeId,
+      display_name: instance.display_name ?? instance.model_id,
+      instance_id: instance.instance_id,
+      type: instance.type ?? modelConfig.type ?? 'Text-to-Speech',
+      supported,
+      modes,
+      port: instance.port,
+      capabilities: configuration.capabilities ?? [],
+      sample_rate: configuration.audio_config?.sample_rate ?? modelConfig.sample_rate ?? null,
+      speakers: configuration.supported_speakers ?? [],
+      languages: configuration.supported_languages ?? [],
+      supports_speed: modelConfig.support_speed === true,
+      native_type: modelConfig.type ?? null,
+    })
+  }
+  return rows
+}
+
+/** Pick the instance for one request: explicit id, else the lightest model that can do the mode. */
+function pickSpeechModel(instances, request) {
+  const wanted = voiceRequestModes(request)
+  if (request.model) {
+    const exact = instances.find((m) => m.id === request.model || m.display_name === request.model)
+    if (!exact) {
+      throw new Error(`${request.model} is not running on the device (running speech models: ${instances.map((m) => m.id).join(', ') || 'none'}). Load it with tiiny_load, or omit model to auto-select.`)
+    }
+    if (!exact.modes.some((mode) => wanted.includes(mode))) {
+      throw new Error(`${exact.id} cannot do a ${request.kind} voice: it supports ${exact.supported.join(', ') || 'no voice control'}. `
+        + 'Voice design needs Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign; cloning needs Qwen/Qwen3-TTS-12Hz-1.7B-Base or another Voice Clone model.')
+    }
+    return exact
+  }
+  const ranked = instances
+    .filter((m) => m.modes.some((mode) => wanted.includes(mode)))
+    .sort((a, b) => Math.min(...a.modes.map((mode) => VOICE_MODES[mode].weight)) - Math.min(...b.modes.map((mode) => VOICE_MODES[mode].weight)))
+  if (ranked.length === 0) {
+    const have = instances.map((m) => `${m.id} (${m.modes.join(', ') || 'no voice control'})`).join('; ')
+    throw new Error(`No running speech model can do a ${request.kind} voice.${have ? ` Running: ${have}.` : ''} `
+      + `${request.kind === 'design' ? 'Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign designs new voices; ' : request.kind === 'clone' ? 'Qwen/Qwen3-TTS-12Hz-1.7B-Base clones voices; ' : ''}load one with tiiny_load to use this mode.`)
+  }
+  return ranked[0]
+}
+
+/** Extract `item_0` from an OpenAI-style `{"data":[{...}]}` if the payload was JSON. */
+function openAiItem(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null
+  if (body.error) throw new Error(typeof body.error === 'string' ? body.error : String(body.error.message ?? JSON.stringify(body.error)))
+  return Array.isArray(body.data) ? body.data[0] ?? null : null
+}
+
+function sniffAudioMediaType(bytes, hint) {
+  const head = Buffer.from(bytes.subarray(0, 16))
+  const ascii = head.toString('latin1')
+  if (ascii.startsWith('RIFF') && ascii.slice(8, 12) === 'WAVE') return 'audio/wav'
+  if (ascii.startsWith('ID3')) return 'audio/mpeg'
+  if (ascii.slice(0, 4) === 'OggS') return ascii.includes('Opus') ? 'audio/opus' : 'audio/ogg'
+  if (ascii.startsWith('fLaC')) return 'audio/flac'
+  if (ascii.startsWith('FORM') && ascii.slice(8, 12) === 'AIFF') return 'audio/aiff'
+  if (ascii.slice(4, 8) === 'ftyp') return 'audio/mp4'
+  if (bytes.length > 1 && bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return 'audio/mpeg'
+  if (ascii.startsWith('\x1aE\xdf\xa3')) return 'audio/webm'
+  if (hint && AUDIO_MEDIA_EXTENSIONS[hint.split(';')[0].trim()]) return hint.split(';')[0].trim()
+  // Speech models answer WAV by default; a JSON body was already rejected.
+  return 'audio/wav'
+}
+
+function audioExtension(mediaType) {
+  return AUDIO_MEDIA_EXTENSIONS[mediaType] ?? '.wav'
+}
+
+/**
+ * One `/v1/audio/speech` call, addressed the way the sender can reach the
+ * model. The device publishes each running model on its own port under that
+ * port's virtual host, and routes all of them through the management port's
+ * `openai.api.tiiny` hub; the hub does not recognise every model id (a
+ * single-model preset runtime such as Supertonic only answers on its own
+ * port), so callers try the instance port first and fall back to the hub.
+ * Returns raw bytes plus the response headers.
+ */
+async function speechTargets(config, instance) {
+  // With no instance this is the hub, which renders a described voice without
+  // any model being loaded.
+  const targets = instance?.port
+    ? [{ label: `port ${instance.port}`, port: instance.port, host: `servicep${instance.port}.api.tiiny` }]
+    : []
+  targets.push({ label: 'hub', host: 'openai.api.tiiny' })
+  return targets
+}
+
+async function speechCall(config, instance, body, { signal } = {}) {
+  const failures = []
+  for (const target of await speechTargets(config, instance)) {
+    let response
+    try {
+      response = await call(config, '/v1/audio/speech', {
+        method: 'POST',
+        ...(target.port ? { port: target.port } : {}),
+        host: target.host,
+        // The hub needs the catalogue model id; an instance needs its runtime id.
+        body: (() => {
+          const model = target.port ? (instance.runtimeId ?? instance.model_id) : (instance?.model_id ?? body.model ?? null)
+          return model ? { ...body, model } : { ...body }
+        })(),
+        raw: true,
+        signal,
+        timeoutMs: SPEECH_CALL_TIMEOUT_MS,
+      })
+    } catch (error) {
+      const message = String(error?.message ?? error)
+      failures.push(`${target.label}: ${message.slice(0, 200)}`)
+      // Only a routing/shape rejection is worth another address; a real
+      // synthesis failure must surface.
+      if (/\((404|405|502|503)\)|not found|not loaded|not supported by this host/i.test(message)) continue
+      throw error
+    }
+    if (!Buffer.isBuffer(response)) {
+      const item = openAiItem(response)
+      const b64 = item?.b64_json ?? item?.audio ?? item?.audio_data
+      if (!b64) {
+        const error = response?.error ?? response?.message
+        const detail = typeof error === 'string' ? error : JSON.stringify(response).slice(0, 300)
+        failures.push(`${target.label}: no audio (${detail.slice(0, 200)})`)
+        // The address answered; only a routing complaint is worth the hub. A
+        // model that failed to synthesize fails the request outright.
+        if (!/not found|not loaded|not supported by this host|model field is required/i.test(detail)) {
+          throw new Error(`The device could not synthesize speech: ${detail.slice(0, 300)}`)
+        }
+        continue
+      }
+      const bytes = Buffer.from(String(b64), 'base64')
+      return { bytes, mediaType: sniffAudioMediaType(bytes, null), headers: {} }
+    }
+    const headers = response.headers ?? {}
+    return { bytes: response, mediaType: sniffAudioMediaType(response, headers['x-audio-format'] ?? headers['content-type']), headers }
+  }
+  throw new Error(`The device did not synthesize speech. ${failures.join(' | ')}`)
+}
+
+/**
+ * Reject a request that cannot succeed before a background job is created:
+ * an unknown preset name, a saved voice without a stored description, or a
+ * clone request on firmware that cannot speak a reference clip.
+ */
+async function validateSpeechRequest(config, request, libraryDir) {
+  if (request.kind === 'preset' || request.kind === 'instruct') {
+    if (!request.preset || !String(request.preset).trim()) throw new Error('preset is required for a preset voice.')
+    const known = (await speechInstances(config).catch(() => [])).flatMap((m) => m.speakers)
+    if (known.length > 0 && !known.includes(request.preset) && !request.model) {
+      throw new Error(`"${request.preset}" is not a preset voice on a running speech model (${known.slice(0, 12).join(', ')}${known.length > 12 ? ', …' : ''}). `
+        + `Saved voices: ${savedNames(libraryDir).join(', ') || 'none'} (pass them as voice=<name>).`)
+    }
+    return
+  }
+  if (request.kind === 'design') {
+    if (!request.description) throw new Error('A voice needs a description (describe=...) to be designed.')
+    if (request.savedVoice && !request.description) {
+      throw new Error(`The saved voice "${request.savedVoice.slug}" has no stored description, so it cannot be re-rendered. Describe the voice and save it again.`)
+    }
+    return
+  }
+  if (request.kind === 'clone') {
+    throw new Error('This device cannot clone a voice from a reference clip: no installable speech model exposes reference-audio cloning '
+      + '(a clip in `voice` is rejected as an unsupported speaker). Use a described voice (describe=...) or a preset instead.')
+  }
+}
+
+/** Read a reference audio file and normalise it for the speech model with ffmpeg. */
+async function prepareReference(dir, sourcePath, signal) {
+  let source
+  try {
+    source = readFileSync(sourcePath)
+  } catch (error) {
+    throw new Error(`Cannot read reference audio "${sourcePath}": ${error?.message ?? error}`)
+  }
+  if (source.length === 0) throw new Error(`Reference audio "${sourcePath}" is empty.`)
+  const out = join(dir, 'reference.wav')
+  // 24 kHz mono 16-bit PCM: what zero-shot clone models are trained on, and
+  // small enough to keep in the saved voice folder.
+  await runMedia('ffmpeg', ['-y', '-i', sourcePath, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', out], { signal, timeoutMs: 120000 })
+  const seconds = await mediaDuration(out)
+  if (!(seconds >= 0.5)) throw new Error(`Reference audio "${sourcePath}" is too short to clone (${seconds.toFixed(2)}s).`)
+  return { path: out, seconds }
+}
+
+/**
+ * The voice library directory for one caller. Plugins see the config they were
+ * loaded with, so the root comes from the host instance (registered config ->
+ * TIINY_VOICES_DIR); speech calls pass the session workspace so a conversation
+ * keeps its voices with its own work.
+ */
+function voiceDirFor(root) {
+  const resolved = root ?? VOICES_DIR
+  return resolved ?? join(process.cwd(), 'tiiny-voices')
+}
+
+/** Every voice in one library (or all libraries, when no root is named). */
+function readVoiceLibrary(root) {
+  const dirs = root === undefined && !VOICES_DIR ? [...voiceRoots()] : [voiceDirFor(root)]
+  const voices = []
+  for (const dir of dirs) {
+    let entries = []
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name !== 'renders').map((entry) => entry.name)
+    } catch {
+      continue
+    }
+    for (const slug of entries) {
+      try {
+        const meta = JSON.parse(readFileSync(join(dir, slug, 'voice.json'), 'utf8'))
+        const reference = join(dir, slug, 'reference.wav')
+        if (!existsSync(reference)) continue
+        voices.push({ slug, reference, ...meta, dir })
+      } catch { /* an unreadable entry is skipped, never fatal */ }
+    }
+  }
+  return voices.sort((a, b) => a.slug.localeCompare(b.slug))
+}
+
+/** Known library roots: the configured one, the old user-wide location, and cwd. */
+function voiceRoots() {
+  return new Set([voiceDirFor()])
+}
+
+function findVoice(name, root) {
+  const slug = normalizeVoiceName(name)
+  if (!VOICE_SLUG.test(slug)) return null
+  return readVoiceLibrary(root).find((voice) => voice.slug === slug) ?? null
+}
+
+function savedNames(root) {
+  return readVoiceLibrary(root).map((voice) => voice.slug)
+}
+
+function formatVoiceLibrary(voices) {
+  if (voices.length === 0) return 'No saved voices yet. tiiny_speech_design name="..." describes a voice and saves it for reuse by name.'
+  const lines = [`Saved voices (${voices.length}):`]
+  for (const voice of voices) {
+    lines.push(`- ${voice.slug}${voice.description ? ` — ${voice.description}` : ''}${voice.createdAt ? ` (${String(voice.createdAt).slice(0, 10)})` : ''}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Resolve how one call should produce a voice:
+ *   { kind: 'design', model?, description }    a new voice from a description
+ *   { kind: 'clone', model?, reference, name } an existing audio clip
+ *   { kind: 'preset'|'instruct', model?, preset, instruction }
+ * A saved voice named in `voice` resolves to its stored reference clip, so it
+ * is reproduced exactly instead of redescribed.
+ */
+function resolveVoiceRequest(args, root = null) {
+  let describe = String(args.describe ?? '').trim() || null
+  let preset = String(args.preset ?? '').trim() || null
+  const instruction = String(args.instructions ?? '').trim() || null
+  const named = args.voice ? String(args.voice).trim() : null
+  let reference = args.reference_path ? String(args.reference_path).trim() : null
+  let name = args.name ? normalizeVoiceName(args.name) : null
+  let savedVoice = null
+  if (named && !describe && !preset && !reference) {
+    const saved = findVoice(named, root ?? undefined)
+    if (saved) {
+      savedVoice = saved
+      describe = saved.description ?? null
+      name = name ?? saved.slug
+    } else {
+      preset = named
+    }
+  }
+  if (describe && reference) throw new Error('describe and reference_path describe two different voices; pass one.')
+  if (name && !VOICE_SLUG.test(name)) throw new Error('name must be lowercase letters, digits, dashes, or underscores.')
+  if (reference) return { kind: 'clone', model: args.model ?? null, reference, name: name ?? null, description: describe }
+  if (describe) return { kind: 'design', model: args.model ?? null, description: describe, name: name ?? null, savedVoice }
+  if (preset && instruction) return { kind: 'instruct', model: args.model ?? null, preset, instruction }
+  if (preset) return { kind: 'preset', model: args.model ?? null, preset }
+  return null
+}
+
+/**
+ * Which speech-mode names satisfy a request. "custom_voice" is what the
+ * device's own runtime reports for preset-speaker synthesis; "preset" and
+ * "instruct" describe how the tool uses it.
+ */
+function voiceRequestModes(request) {
+  if (request.kind === 'clone') return ['clone']
+  if (request.kind === 'design') return ['design']
+  return ['custom_voice', 'preset', 'instruct']
+}
+
+/**
+ * Synthesize one request on a running instance. Design mode sends the
+ * description as `instructions` with no speaker; clone mode sends the
+ * reference clip as base64 in `voice`; preset/instruct send the speaker name
+ * plus, for instruct, the style instruction.
+ */
+async function synthesize(config, instance, request, { dir, signal, onProgress }) {
+  const notes = []
+  const body = { input: request.text, response_format: request.format }
+  if (request.speed !== undefined && instance.supports_speed) body.speed = request.speed
+  else if (request.speed !== undefined) notes.push(`${instance.id} reports no speed control, and the device applies none (a speed value is accepted but ignored), so the speech is at the model's natural pace.`)
+  if (request.kind === 'clone') {
+    // A request carrying a reference clip cannot be synthesized from that clip
+    // on this runtime: the speech API's only speaker input is `voice`, and a
+    // clip or base64 string in it is rejected ("Unsupported speaker: ...",
+    // "custom_voice is not supported"). The clip is kept as the recorded
+    // reference for the voice, but the request is refused instead of quietly
+    // speaking it in some other voice.
+    const reference = await prepareReference(dir, request.reference, signal)
+    const subject = request.referencePath ? 'the saved voice' : `the reference clip (${reference.seconds.toFixed(1)}s)`
+    throw new Error(`This device cannot clone a voice from ${subject}: no installable speech model exposes reference-audio cloning `
+      + '(every Voice Clone model answers "custom_voice is not supported by this model", and a clip in `voice` is rejected as an unsupported speaker). '
+      + (request.description ? 'It was designed from the description so it can be reused later. ' : '')
+      + `To speak now, use a described voice (tiiny_speech_design describe=...) or a preset voice (tiiny_speech preset=...).`)
+  } else if (request.kind === 'design') {
+    body.instructions = request.description
+  } else {
+    if (instance.speakers.length && request.preset && !instance.speakers.includes(request.preset)) {
+      const names = savedNames(request.libraryDir)
+      throw new Error(`"${request.preset}" is not a voice on ${instance.id}. Known presets: ${instance.speakers.join(', ')}${names.length ? `. Saved voices: ${names.join(', ')} (pass them as voice=<name>)` : ''}.`)
+    }
+    body.voice = request.preset
+    if (request.kind === 'instruct') body.instructions = request.instruction
+  }
+  onProgress?.({ line: `speaking with ${instance.display_name} (${request.kind}, ${instance.port})` })
+  const result = await speechCall(config, instance, body, { signal })
+  if (/audio\/pcm|audio\/l16/.test(result.mediaType)) {
+    notes.push('The device returned headerless PCM; convert it before players accept it.')
+  }
+  return { ...result, instance, model: instance.id, notes }
+}
+
+/** Save a rendered WAV as a reusable voice under <voices>/<slug>. */
+async function saveVoice(dir, { name, describe, model, format, bytes }, libraryDir) {
+  const root = voiceDirFor(libraryDir)
+  const previous = readVoiceLibrary(root).find((voice) => voice.slug === name) ?? null
+  const folder = join(root, name)
+  // The library may sit outside the workspace; create the whole chain, or the
+  // first save fails with ENOENT on a fresh machine.
+  mkdirSync(folder, { recursive: true })
+  const source = join(dir, 'designed.wav')
+  writeFileSync(source, bytes)
+  const prepared = await prepareReference(dir, source, undefined)
+  const target = join(folder, 'reference.wav')
+  await runMedia('ffmpeg', ['-y', '-i', prepared.path, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', target], { timeoutMs: 120000 })
+  const meta = { slug: name, description: describe, model, format, seconds: Number(prepared.seconds.toFixed(2)), createdAt: new Date().toISOString() }
+  writeFileSync(join(folder, 'voice.json'), `${JSON.stringify(meta, null, 2)}\n`)
+  return { meta, target, previous, folder }
+}
+
+/** Whether the device can speak a described voice (a voice-design model is running or installed). */
+async function voiceDesignAvailable(config) {
+  const instances = await speechInstances(config)
+  if (instances.some((meta) => meta.modes.includes('design'))) return true
+  const installed = await api(config, '/api/v1/models/').catch(() => ({ data: [] }))
+  return (installed?.data ?? []).some((meta) => speechModes(meta).includes('design'))
+}
+
+// The Tiiny is a shared device: other agents and the user's own model picks use
+// the same NPU. Speech therefore prefers a TTS model that is already running and
+// only starts one when the device has none, so a voice request never evicts
+// another agent's image or chat model just to warm up its own.
+
+/** Running speech models, else a loaded-but-not-ready speech model, else null. */
+async function readySpeechState(config, signal) {
+  const instances = await speechInstances(config, signal)
+  if (instances.length > 0) {
+    return { running: instances, pending: null, voiceDesignReady: instances.some((m) => m.modes.includes('design')) }
+  }
+  const running = await api(config, '/api/v1/models/running', { signal }).catch(() => ({}))
+  const pending = (running?.pending ?? []).find((id) => /speech|tts/i.test(id)) ?? running?.pending?.[0] ?? null
+  return { running: [], pending: pending ?? null, voiceDesignReady: false }
+}
+
+/**
+ * Render a described voice. A running voice-design instance is used when there
+ * is one; a design never falls back to a preset model.
+ * hub ignores any extra `voice` field, so it is only sent to a real design
+ * instance, never used to fall back onto a preset voice.
+ */
+async function renderDescribedVoice(config, request, { signal, onProgress, instance }) {
+  if (!instance) {
+    throw new Error('A described voice needs a running voice-design model (Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign); '
+      + 'none is responding right now. The device hub cannot render a design without one. Try again once it is loaded and answering.')
+  }
+  onProgress?.({ line: `designing the voice with ${instance.display_name}` })
+  const result = await speechCall(config, instance, { input: request.text, instructions: request.description, response_format: request.format }, { signal })
+  return { ...result, notes: [], instance }
+}
+
+/** Is anything at all loaded on the device (so warming up a TTS model would evict it)? */
+async function deviceIsBusy(config) {
+  const npu = await api(config, '/api/v1/models/npu/status').catch(() => null)
+  return (npu?.models ?? []).length > 0
+}
+
+/**
+ * Make sure at least one speech model is running without disturbing models that
+ * already occupy the NPU. A downloaded speech model is loaded only on an idle
+ * device; on a busy device the request fails with an explanation instead of
+ * evicting someone else's model. `force: true` (the shared-device override)
+ * loads regardless and reports what had to go.
+ */
+async function prepareSpeechDevice(config, request, { signal, onProgress, force = false }) {
+  const state = await readySpeechState(config, signal)
+  if (state.running.length > 0) {
+    const picked = pickSpeechModel(state.running, request)
+    return { instance: picked, evicted: [], notes: [] }
+  }
+  if (!force && (await deviceIsBusy(config))) {
+    throw new Error('No speech model is running, and the Tiiny is busy with other models (it is a shared device), so ' +
+      'loading a speech model would evict whatever another agent or the user has loaded. '
+      + 'Load a speech model yourself when it is convenient (tiiny_load "Supertone/supertonic-3" for presets, or ' +
+      '"Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign" for described voices), or pass force: true to load one and evict the current models.')
+  }
+  if (state.pending) {
+    throw new Error(`${state.pending} is already being loaded on the Tiiny; retry once the device reports it running.`)
+  }
+  const wanted = voiceRequestModes(request)
+  const catalogue = request.model
+    ? [{ id: request.model, model_id: request.model, modes: ['design', 'clone', 'custom_voice'] }]
+    : await downloadedSpeechModels(config, wanted)
+  const failures = []
+  for (const meta of catalogue) {
+    onProgress?.({ line: `loading ${meta.display_name ?? meta.id} on an idle device` })
+    const loaded = await ensureModelLoaded(config, meta.model_id)
+    if (loaded.state !== 'ready') {
+      failures.push(`${meta.model_id}: ${loaded.error ?? 'could not be loaded'}`)
+      continue
+    }
+    const after = await speechInstances(config, signal)
+    const instance = after.find((row) => row.model_id === meta.model_id) ?? after[0]
+    if (!instance) {
+      failures.push(`${meta.model_id}: loaded but the speech endpoint does not list it`)
+      continue
+    }
+    const evicted = loaded.evicted ?? []
+    return { instance, evicted, notes: evicted.length ? [`The device unloaded ${evicted.join(', ')} to make room for ${meta.model_id}.`] : [] }
+  }
+  throw new Error(`No speech model could be started. ${failures.join(' | ') || 'None is downloaded on the device.'}`)
+}
+
+/** Downloaded speech models that can do one of the wanted modes, best-ranked first. */
+async function downloadedSpeechModels(config, wanted) {
+  const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+  const speech = installed.filter((m) => (m.capabilities ?? []).includes('voice'))
+  const capable = speech.filter((m) => speechModes(m).some((mode) => {
+    if (mode === 'design') return wanted.includes('design')
+    if (mode === 'clone') return wanted.includes('clone')
+    return wanted.includes('custom_voice') || wanted.includes('preset')
+  }))
+  const listed = await settle(api(config, '/api/v1/models/online_models'))
+  const online = listed.ok && Array.isArray(listed.value) ? listed.value : []
+  if (capable.length > 0) {
+    return capable.sort((a, b) => Math.min(...speechModes(a).map((m) => VOICE_MODES[m].weight ?? 9)) - Math.min(...speechModes(b).map((m) => VOICE_MODES[m].weight ?? 9)))
+  }
+  const suggestion = online.find((m) => (m.capabilities ?? []).includes('voice') && speechModes(m).some((mode) => wanted.includes(mode)))
+  const fallback = wanted.includes('design') ? 'Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign' : wanted.includes('preset') || wanted.includes('custom_voice') ? 'Supertone/supertonic-3' : 'Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign'
+  const pick = suggestion?.fullname ?? suggestion?.name ?? fallback
+  throw new Error(`No downloaded speech model does this kind of voice. Install ${pick} from Settings → Tiiny, or \`tiiny download ${pick}\`, then retry.`)
+}
+
+// --- Speech tool surface: args, results, notes ------------------------------
+
+const SPEECH_ARGS = {
+  model: { type: 'string', description: 'Running speech model id (see tiiny_models view=running). Omit to auto-select one that can do the requested voice; a downloaded one is loaded, and its load can evict other models.' },
+  format: { type: 'string', enum: ['wav', 'mp3', 'flac', 'ogg'], description: 'Audio file format (default wav).' },
+  speed: { type: 'number', description: 'Playback speed multiplier (0.5-2.0). Supertonic honors it; the Qwen3 TTS runtimes accept it but ignore it, and the result notes say so.' },
+  save_path: { type: 'string', description: 'Where to save the audio. Omit for tiiny-voices/ under the session working directory.' },
+  background: { type: 'boolean', description: 'Run as a background job and return immediately (default true); the job announces the saved path when it completes. Pass false to wait for the file in this result.' },
+  force: { type: 'boolean', description: 'The Tiiny is shared: a speech model is only loaded when the NPU is otherwise idle (a running one is used as-is), so another agent\'s models are not evicted. Set force: true to load a speech model anyway and evict the current models (they are reported).' },
+}
+
+function speechResultSchema() {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['status', 'notes'],
+    properties: {
+      status: { type: 'string', description: '"running" for a background job, otherwise "completed".' },
+      jobId: { type: 'string', description: 'Background job id, when the run is asynchronous.' },
+      path: { type: 'string', description: 'Absolute path of the saved audio file.' },
+      model: { type: 'string', description: 'Device speech model that spoke.' },
+      mode: { type: 'string', description: 'design, clone, preset, or instruct.' },
+      voice: { type: 'string', description: 'Saved voice name, when the voice is reused by name.' },
+      seconds: { type: 'number', description: 'Audio duration in seconds.' },
+      mediaType: { type: 'string' },
+      bytes: { type: 'integer' },
+      text: { type: 'string', description: 'The text that was spoken.' },
+      notes: { type: 'array', items: { type: 'string' } },
+    },
+  }
+}
+
+function renderSpeechResult(value) {
+  if (value.status === 'running') {
+    return [{
+      type: 'text',
+      text: [
+        `<job>${value.jobId}</job>`,
+        '<status>running</status>',
+        '<content>The speech is being synthesized in the background. The job announces the saved path when it completes; progress appears in the Waiting on Tiiny card and the Jobs list.</content>',
+        ...(value.notes ?? []).map((note) => `<note>${note}</note>`),
+      ].join('\n'),
+    }]
+  }
+  const lines = [
+    `<path>${value.path}</path>`,
+    '<type>audio</type>',
+    `<model>${value.model}</model>`,
+    `<voice-mode>${value.mode}</voice-mode>`,
+    ...(value.voice ? [`<voice>${value.voice}</voice>`] : []),
+    `<content>${value.mediaType} audio, ${Number(value.seconds ?? 0).toFixed(1)}s, ${value.bytes} bytes</content>`,
+  ]
+  for (const note of value.notes ?? []) lines.push(`<note>${note}</note>`)
+  return [{ type: 'text', text: lines.join('\n') }]
+}
+
+function validateSpeechArgs(args) {
+  const format = args.format === undefined ? 'wav' : String(args.format).toLowerCase()
+  if (!['wav', 'mp3', 'flac', 'ogg'].includes(format)) throw new Error('format must be wav, mp3, flac, or ogg.')
+  let speed
+  if (args.speed !== undefined) {
+    speed = Number(args.speed)
+    if (!Number.isFinite(speed) || speed < 0.5 || speed > 2) throw new Error('speed must be a number between 0.5 and 2.0.')
+  }
+  return { format, speed }
+}
+
+/** Save the audio under tiiny-voices/ (or save_path) and report its duration. */
+async function finishSpeech(child, exec, result, { text, mode, savePath, hostDir = null }) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  let target
+  if (hostDir) {
+    // Callers without an agent session (Settings → Tiiny voice studio) get a
+    // host-owned folder; it is not in the workspace, so the client reads it
+    // through the plugin's own /files route.
+    target = join(hostDir, `tiiny-voice-${stamp}${audioExtension(result.mediaType)}`)
+  } else {
+    // A conversation resolves its own session working directory; a headless
+    // run has none and writes under the directory the engine was given.
+    const cwd = await child.workingDirectory.ensure(exec.agent ?? null, exec.signal)
+    target = savePath
+      ? resolve(cwd, String(savePath))
+      : join(cwd, 'tiiny-voices', `tiiny-voice-${stamp}${audioExtension(result.mediaType)}`)
+  }
+  mkdirSync(dirname(target), { recursive: true })
+  const notes = [...(result.notes ?? [])]
+  writeFileSync(target, result.bytes)
+  let seconds = 0
+  try {
+    seconds = await mediaDuration(target)
+  } catch { /* ffprobe is best effort; the file is already saved */ }
+  let savedName
+  if (seconds > 0) {
+    try {
+      const measured = await runMedia('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=sample_rate,channels', '-of', 'default=nw=1:nk=1', target])
+      const [rate, channels] = measured.trim().split('\n').map((line) => Number(line.split('=').pop()))
+      if (Number.isFinite(rate) && rate > 0) notes.push(`Output: ${rate} Hz, ${channels || 1} channel${(channels || 1) === 1 ? '' : 's'}.`)
+    } catch { /* format details are a nicety */ }
+  }
+  if (!(seconds > 0)) notes.push('The duration could not be measured on the host (ffprobe is missing or the format is unusual).')
+  return {
+    status: 'completed',
+    path: target,
+    model: result.model,
+    mode,
+    // The voice that was applied: a saved one just written or a reused saved
+    // voice named on the request (recorded as savedVoice by the resolver).
+    ...((savedName = result.voice?.slug ?? result.savedVoice?.slug ?? null) ? { voice: savedName } : {}),
+    seconds: Number(seconds.toFixed(2)),
+    mediaType: result.mediaType,
+    bytes: result.bytes.length,
+    text,
+    notes,
+  }
+}
+
+/** Short, natural text used to render a new voice once before it speaks the user's text. */
+function nameSampleText(text) {
+  const firstSentence = String(text).split(/(?<=[.!?])\s+/)[0] ?? ''
+  const sample = firstSentence.length >= 40 ? firstSentence : `${text} This voice was designed on the Tiiny Pocket.`
+  return sample.length > 320 ? `${sample.slice(0, 317)}...` : sample
+}
+
+/**
+ * Speak the text and save it: inline when background is false, otherwise as a
+ * Tiiny background job whose completion notice carries the saved path.
+ */
+async function runSpeechTool(child, exec, config, { request, args, kind, label, hostDir = null }) {
+  if (!request) {
+    throw new Error('Choose a voice: reference_path (clone a clip), voice=<name> (saved voice), preset (built-in voice), instructions (style on a preset), or use tiiny_speech_design (describe a new voice).')
+  }
+  const { format, speed } = validateSpeechArgs(args)
+  const force = args.force === true
+  // Saved voices live with the caller's workspace; a headless caller uses the
+  // configured store or the working directory (see voiceDirFor).
+  const libraryDir = request.libraryDir ?? await conversationVoiceLibrary(child, exec, config)
+  // Everything that can be checked without touching the device is checked
+  // here, so a typo fails the tool call instead of becoming a failed job.
+  await validateSpeechRequest(config, request, libraryDir)
+
+  const speakOnce = async ({ signal, onProgress }) => {
+    const dir = mediaTemp()
+    try {
+      const base = { ...request, text: request.text, format, speed, libraryDir }
+      // Shared device: a running speech model is used as-is; a model is loaded
+      // only on an otherwise idle device (see prepareSpeechDevice).
+      let ready = null
+      if (base.kind !== 'clone' && !force) {
+        ready = await readySpeechState(config, signal)
+        if (ready.running.length === 0) ready = await prepareSpeechDevice(config, base, { signal, onProgress })
+      }
+      // Pick the running instance for this request. A described voice needs a
+      // design instance and a preset needs a preset-capable one; nothing is
+      // ever borrowed from the wrong kind of model.
+      let instance = null
+      if (base.kind !== 'clone') {
+        const candidates = ready?.running?.length ? ready.running : await speechInstances(config, signal)
+        instance = pickSpeechModel(candidates, base)
+      }
+
+      let result
+      if (base.kind === 'design') {
+        if (base.savedVoice) onProgress?.({ line: `re-playing the saved voice "${base.savedVoice.slug}"` })
+        const raw = await renderDescribedVoice(config, base, { signal, onProgress, instance })
+        result = { ...raw, model: instance.id }
+        const keepName = base.name && !base.savedVoice ? base.name : null
+        if (keepName) {
+          const kept = await saveVoice(dir, { name: keepName, describe: base.description, model: result.model, format: result.mediaType, bytes: result.bytes }, libraryDir)
+          result.notes.push(kept.previous
+            ? `Replaced the saved voice "${keepName}" (it was: ${kept.previous.description ?? 'no description'}).`
+            : `Saved the voice as "${keepName}" in ${kept.folder}; reuse it later with voice: "${keepName}".`)
+          result.voice = kept.meta
+        } else if (base.savedVoice) {
+          result.voice = base.savedVoice
+          result.notes.unshift(`"${base.savedVoice.slug}" is a saved voice: re-rendered from its stored description, so it matches the saved voice.`)
+        } else {
+          result.notes.push('Not saved as a named voice: pass name to keep this voice for later reuse.')
+        }
+      } else {
+        // A clone request carries a reference clip this firmware cannot speak;
+        // synthesize refuses it with the explanation.
+        result = await synthesize(config, instance, base, { dir, signal, onProgress })
+      }
+      // Loading a speech model may evict the conversation's own chat model.
+      const restored = await restoreChatModel(config, exec)
+      if (restored) result.notes.push(restored)
+      return await finishSpeech(child, exec, result, { text: base.text, mode: base.kind, savePath: args.save_path, hostDir })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+  if (args.background === false || hostDir) return await speakOnce({ signal: exec.signal ?? undefined, onProgress: null })
+  const jobId = startTiinyJob(child, exec, {
+    kind,
+    label,
+    sessionId: exec.agent?.id,
+    work: async (context) => {
+      const finished = await speakOnce(context)
+      // The job result is what tiiny_jobs and job_output show after completion.
+      return `Audio saved [${finished.mode}${finished.voice ? `, voice ${finished.voice}` : ''}]: ${finished.path}`
+    },
+  })
+  return { status: 'running', jobId, notes: ['Saved under tiiny-voices/ unless save_path was given.'] }
+}
+
+
+// ---------------------------------------------------------------------------
+// Vector & motion studio: host-side deterministic media tools
+// ---------------------------------------------------------------------------
+
+async function runMedia(bin, args, { timeoutMs = 120000, signal, maxBuffer = 32 * 1024 * 1024, input } = {}) {
+  try {
+    // `execFile` has no stdin option; a child with an inherited pipe receives
+    // the bytes and is closed when they are written.
+    // execFile has no stdin option, so a child that needs bytes gets a manual
+    // pipe; when the caller has no abort signal, spawn would reject the option.
+    const child = input === undefined ? null : spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], ...(signal ? { signal } : {}) })
+    const { stdout } = child
+      ? await new Promise((resolve, reject) => {
+        let out = ''
+        let err = ''
+        child.stdout.on('data', (chunk) => { out += chunk })
+        child.stderr.on('data', (chunk) => { if (err.length < 8192) err += chunk })
+        child.on('error', reject)
+        child.on('close', (code) => (code === 0 ? resolve({ stdout: out }) : reject(Object.assign(new Error(`exit ${code}`), { stderr: err }))))
+        child.stdin.on('error', () => { /* the child may close stdin early */ })
+        child.stdin.end(input)
+      })
+      : await execFileAsync(bin, args, { timeout: timeoutMs, signal, maxBuffer })
+    return stdout
+  } catch (error) {
+    const detail = `${error?.stderr ?? ''}`.trim() || error?.message || String(error)
+    throw new Error(`${bin} failed: ${detail.slice(0, 300)}`)
+  }
+}
+
+function mediaTemp() {
+  return mkdtempSync(join(tmpdir(), 'tiiny-media-'))
+}
+
+async function rasterizeSvg(svgPath, pngPath, width, signal) {
+  await runMedia('rsvg-convert', ['-w', String(width), '-o', pngPath, svgPath], { signal })
+}
+
+async function pngSize(path) {
+  const out = await runMedia('magick', ['identify', '-format', '%w %h', path])
+  const [width, height] = out.trim().split(/\s+/).map(Number)
+  return { width, height }
+}
+
+async function mediaDuration(path) {
+  const out = await runMedia('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', path])
+  return parseFloat(out.trim()) || 0
+}
+
+/** Append raster previews to the conversation as logged image messages. */
+async function deferMediaPreview(child, exec, items, caption) {
+  const attachments = child.get('attachments')
+  if (!attachments || typeof exec.deferContext !== 'function' || items.length === 0) return
+  const blocks = []
+  for (const item of items) {
+    try {
+      const ref = await attachments.saveImage({ data: item.data, mediaType: item.mediaType, name: item.name ?? 'preview.png' })
+      blocks.push({
+        type: 'image',
+        attachment: {
+          attachmentId: ref.attachmentId,
+          mediaType: ref.mediaType,
+          bytes: ref.bytes,
+          width: ref.width,
+          height: ref.height,
+          ...(ref.name === undefined ? {} : { name: ref.name }),
+        },
+      })
+    } catch { /* preview is best effort */ }
+  }
+  if (blocks.length === 0) return
+  exec.deferContext({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: caption }, ...blocks],
+    source: { kind: 'user' },
+  })
+}
+
+function escapeXml(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+/**
+ * Find the end of a start tag, respecting quoted attribute values.
+ *
+ * A plain `[^>]*` scan (the previous implementation) stops at the first `>` even
+ * when it sits inside an attribute value such as `data-x="a > b"`, which
+ * truncated the tag and emitted malformed SVG. Returns the index just past the
+ * closing `>`, or -1.
+ */
+function startTagEnd(svg, from) {
+  let quote = null
+  for (let i = from; i < svg.length; i++) {
+    const ch = svg[i]
+    if (quote) {
+      if (ch === quote) quote = null
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === '>') {
+      return i + 1
+    }
+  }
+  return -1
+}
+
+/** True when a tag sits inside a non-rendering container such as <defs>. */
+function insideDefsBefore(svg, index) {
+  const head = svg.slice(0, index)
+  const open = (head.match(/<defs\b/gi) ?? []).length
+  const close = (head.match(/<\/defs\s*>/gi) ?? []).length
+  return open > close
+}
+
+const SVG_ATTR_RE = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*("([^"]*)"|'([^']*)')/g
+
+function parseSvgAttrs(source) {
+  const attrs = {}
+  let attr
+  SVG_ATTR_RE.lastIndex = 0
+  while ((attr = SVG_ATTR_RE.exec(source)) !== null) attrs[attr[1]] = attr[3] ?? attr[4] ?? ''
+  return attrs
+}
+
+/**
+ * Locate one element by id and parse its attributes.
+ *
+ * Scans start tags in document order with quote- and comment-awareness and
+ * prefers an element outside <defs>, so a same-id template inside <defs> no
+ * longer shadows the drawable element further down the document.
+ */
+function findSvgElement(svg, id) {
+  const target = String(id)
+  const startRe = /<!--[\s\S]*?-->|<([a-zA-Z][a-zA-Z0-9:_-]*)/g
+  let fallback = null
+  let match
+  while ((match = startRe.exec(svg)) !== null) {
+    if (match[1] === undefined) continue
+    const end = startTagEnd(svg, match.index)
+    if (end === -1) break
+    const raw = svg.slice(match.index, end)
+    const attrs = parseSvgAttrs(raw.slice(match[1].length + 1))
+    if (attrs.id !== target) {
+      startRe.lastIndex = end
+      continue
+    }
+    const element = {
+      tag: match[1],
+      attrs,
+      raw,
+      index: match.index,
+      selfClosing: /\/\s*>$/.test(raw),
+      inDefs: insideDefsBefore(svg, match.index),
+    }
+    if (!element.inDefs) return element
+    fallback ??= element
+    startRe.lastIndex = end
+  }
+  return fallback
+}
+
+/** Every id that appears in the document, for actionable "no such id" errors. */
+function svgElementIds(svg) {
+  const ids = new Set()
+  const startRe = /<!--[\s\S]*?-->|<([a-zA-Z][a-zA-Z0-9:_-]*)/g
+  let match
+  while ((match = startRe.exec(svg)) !== null) {
+    if (match[1] === undefined) continue
+    const end = startTagEnd(svg, match.index)
+    if (end === -1) break
+    const attrs = parseSvgAttrs(svg.slice(match.index, end).slice(match[1].length + 1))
+    if (attrs.id) ids.add(attrs.id)
+    startRe.lastIndex = end
+  }
+  return [...ids]
+}
+
+function svgViewBox(svg) {
+  const match = /viewBox=["']([^"']+)["']/.exec(svg)
+  if (!match) return null
+  const parts = match[1].trim().split(/[\s,]+/).map(Number)
+  return parts.length === 4 && parts.every(Number.isFinite) ? parts : null
+}
+
+/**
+ * The SVG's own geometry as authoring dimensions: explicit width/height when
+ * they are unitless or px, otherwise the viewBox extent. Returns null when the
+ * document declares neither.
+ */
+function svgIntrinsicSize(svg) {
+  const head = svg.slice(0, svg.indexOf('>') + 1)
+  const dim = (name) => {
+    const match = new RegExp(`\\b${name}\\s*=\\s*["']\\s*([\\d.]+)\\s*(px)?\\s*["']`, 'i').exec(head)
+    return match ? Number(match[1]) : NaN
+  }
+  const width = dim('width')
+  const height = dim('height')
+  if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+    return { width: Math.round(width), height: Math.round(height) }
+  }
+  const box = svgViewBox(svg)
+  return box === null ? null : { width: Math.round(box[2]), height: Math.round(box[3]) }
+}
+
+/** Approximate element center so rotate/scale pivot sensibly. */
+function svgElementCenter(element, viewBox) {
+  const num = (name) => parseFloat(element.attrs[name] ?? 'NaN')
+  const tag = element.tag
+  if (tag === 'circle' || tag === 'ellipse') return [num('cx') || 0, num('cy') || 0]
+  if (tag === 'rect') return [(num('x') || 0) + (num('width') || 0) / 2, (num('y') || 0) + (num('height') || 0) / 2]
+  if (tag === 'line') return [((num('x1') || 0) + (num('x2') || 0)) / 2, ((num('y1') || 0) + (num('y2') || 0)) / 2]
+  const coords = (element.attrs.d ?? element.attrs.points ?? '').match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi) ?? []
+  const nums = coords.map(Number)
+  if (nums.length >= 4) {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+    for (let i = 0; i + 1 < nums.length; i += 2) {
+      minX = Math.min(minX, nums[i]); maxX = Math.max(maxX, nums[i])
+      minY = Math.min(minY, nums[i + 1]); maxY = Math.max(maxY, nums[i + 1])
+    }
+    return [(minX + maxX) / 2, (minY + maxY) / 2]
+  }
+  return viewBox ? [viewBox[0] + viewBox[2] / 2, viewBox[1] + viewBox[3] / 2] : [0, 0]
+}
+
+/**
+ * Replace one element's opening tag with patched attributes.
+ *
+ * Replaces by document offset so an identical tag earlier in the file can never
+ * be rewritten by mistake. Unknown ids are the caller's business: `strict` turns
+ * them into an error, because silently returning the input produced an
+ * animation that looked successful but never moved anything.
+ */
+function patchSvgElement(svg, id, patch, { strict = false } = {}) {
+  const element = findSvgElement(svg, id)
+  if (!element) {
+    if (!strict) return svg
+    const known = svgElementIds(svg)
+    const list = known.length > 0 ? known.slice(0, 12).map((name) => `"${name}"`).join(', ') : 'none'
+    throw new Error(`No element with id "${id}" in the SVG. Element ids present: ${list}.`)
+  }
+  const attrs = { ...element.attrs, ...patch }
+  const serialized = Object.entries(attrs).map(([name, value]) => ` ${name}="${escapeXml(value)}"`).join('')
+  const opening = `<${element.tag}${serialized}${element.selfClosing ? '/>' : '>'}`
+  return svg.slice(0, element.index) + opening + svg.slice(element.index + element.raw.length)
+}
+
+const EASINGS = {
+  linear: (u) => u,
+  'ease-in-out': (u) => u * u * (3 - 2 * u),
+  'ease-in': (u) => u * u,
+  'ease-out': (u) => u * (2 - u),
+}
+
+/** Sample one keyframe track at normalized time t. */
+function sampleTrack(keys, t, easing) {
+  const ease = EASINGS[easing] ?? EASINGS.linear
+  const sorted = [...keys].sort((a, b) => (a.t ?? 0) - (b.t ?? 0))
+  const out = { x: 0, y: 0, scale: 1, rotate: 0, opacity: 1 }
+  if (sorted.length === 0) return out
+  const first = sorted[0]
+  const last = sorted[sorted.length - 1]
+  const pick = (key) => ({
+    x: Number(key.x ?? 0), y: Number(key.y ?? 0), scale: Number(key.scale ?? 1),
+    rotate: Number(key.rotate ?? 0), opacity: Number(key.opacity ?? 1),
+  })
+  if (t <= (first.t ?? 0)) return pick(first)
+  if (t >= (last.t ?? 1)) return pick(last)
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    const a = sorted[i], b = sorted[i + 1]
+    const ta = a.t ?? 0, tb = b.t ?? 1
+    if (t >= ta && t <= tb) {
+      const u = tb === ta ? 1 : ease((t - ta) / (tb - ta))
+      const pa = pick(a), pb = pick(b)
+      for (const name of Object.keys(out)) out[name] = pa[name] + (pb[name] - pa[name]) * u
+      return out
+    }
+  }
+  return pick(last)
+}
+
+function frameTransform(state, center) {
+  const [cx, cy] = center
+  return `translate(${state.x} ${state.y}) rotate(${state.rotate} ${cx} ${cy}) translate(${cx * (1 - state.scale)} ${cy * (1 - state.scale)}) scale(${state.scale})`
+}
+
+/**
+ * Render an animation spec two ways: a standards-based SMIL SVG, and a raster
+ * frame sequence (rsvg cannot render SMIL) assembled by ffmpeg into GIF/MP4.
+ */
+async function renderAnimation(svg, spec, { width, dir, signal }) {
+  const duration = Number(spec.duration ?? 3)
+  const fps = Math.max(1, Math.min(60, Number(spec.fps ?? 24)))
+  const loop = spec.loop !== false
+  const tracks = Array.isArray(spec.tracks) ? spec.tracks : []
+  const draws = Array.isArray(spec.draw) ? spec.draw : []
+  const viewBox = svgViewBox(svg)
+  const centers = new Map()
+  const centerOf = (id) => {
+    if (!centers.has(id)) {
+      const element = findSvgElement(svg, id)
+      centers.set(id, element ? svgElementCenter(element, viewBox) : [0, 0])
+    }
+    return centers.get(id)
+  }
+
+  // Every referenced id must exist, or the caller gets a static image that
+  // looks like a successful animation. Check once, up front, and name the ids.
+  const missing = [...new Set([...tracks.map((t) => t.id), ...draws.map((d) => d.id)].filter(Boolean))]
+    .filter((id) => findSvgElement(svg, id) === null)
+  if (missing.length > 0) {
+    const known = svgElementIds(svg)
+    const list = known.length > 0 ? known.slice(0, 12).map((name) => `"${name}"`).join(', ') : 'none'
+    throw new Error(
+      `No element in the SVG has ${missing.length === 1 ? 'id' : 'ids'} ${missing.map((id) => `"${id}"`).join(', ')}. `
+      + `Add an id to the target element, or use one of: ${list}.`,
+    )
+  }
+
+  /**
+   * Insert `children` at the end of an element's existing content.
+   *
+   * Replaces by document offset and targets the element's own closing tag, so a
+   * sibling that repeats the opening markup (or an earlier `<g>` whose content
+   * happens to match) can never absorb the animation instead.
+   */
+  const insertInto = (source, element, children) => {
+    const markup = children.join('')
+    const tagRe = new RegExp(`<(/?)${element.tag}\\b`, 'gi')
+    if (element.selfClosing) {
+      const opened = element.raw.slice(0, -2).replace(/\s+$/, '') + '>'
+      return source.slice(0, element.index) + opened + markup + `</${element.tag}>` + source.slice(element.index + element.raw.length)
+    }
+    // Walk this element's own opening tag, counting nested open/close tags of
+    // the same name, until the matching closing tag is found.
+    tagRe.lastIndex = element.index
+    let match = tagRe.exec(source)
+    let depth = 0
+    while ((match = tagRe.exec(source)) !== null) {
+      if (match[1] === '/') {
+        if (depth === 0) {
+          return source.slice(0, match.index) + markup + source.slice(match.index)
+        }
+        depth--
+        continue
+      }
+      const end = startTagEnd(source, match.index)
+      if (end === -1) return source
+      if (!/\/\s*>$/.test(source.slice(match.index, end))) depth++
+      tagRe.lastIndex = end
+    }
+    return source
+  }
+
+  // --- SMIL SVG ---
+  let animated = svg
+  const repeat = loop ? 'indefinite' : '1'
+  const fill = loop ? 'remove' : 'freeze'
+  const spline = (keys) => keys.length > 1
+    ? ` calcMode="spline" keySplines="${keys.slice(1).map(() => '0.42 0 0.58 1').join(';')}"`
+    : ''
+  for (const track of tracks) {
+    const keys = [...(track.keys ?? [])].sort((a, b) => (a.t ?? 0) - (b.t ?? 0))
+    if (keys.length === 0) continue
+    const keyTimes = keys.map((k) => Number(k.t ?? 0)).join(';')
+    const easing = track.easing ?? 'ease-in-out'
+    const spl = easing === 'linear' ? '' : spline(keys)
+    const [cx, cy] = centerOf(track.id)
+    const children = []
+    const values = (fn) => keys.map(fn).join(';')
+    if (keys.some((k) => k.x !== undefined || k.y !== undefined)) {
+      children.push(`<animateTransform attributeName="transform" type="translate" additive="sum" values="${values((k) => `${Number(k.x ?? 0)} ${Number(k.y ?? 0)}`)}" keyTimes="${keyTimes}" dur="${duration}s" repeatCount="${repeat}" fill="${fill}"${spl}/>`)
+    }
+    if (keys.some((k) => k.rotate !== undefined)) {
+      children.push(`<animateTransform attributeName="transform" type="rotate" additive="sum" values="${values((k) => `${Number(k.rotate ?? 0)} ${cx} ${cy}`)}" keyTimes="${keyTimes}" dur="${duration}s" repeatCount="${repeat}" fill="${fill}"${spl}/>`)
+    }
+    if (keys.some((k) => k.scale !== undefined)) {
+      children.push(`<animateTransform attributeName="transform" type="translate" additive="sum" values="${values((k) => `${cx * (1 - Number(k.scale ?? 1))} ${cy * (1 - Number(k.scale ?? 1))}`)}" keyTimes="${keyTimes}" dur="${duration}s" repeatCount="${repeat}" fill="${fill}"${spl}/>`)
+      children.push(`<animateTransform attributeName="transform" type="scale" additive="sum" values="${values((k) => `${Number(k.scale ?? 1)}`)}" keyTimes="${keyTimes}" dur="${duration}s" repeatCount="${repeat}" fill="${fill}"${spl}/>`)
+    }
+    if (keys.some((k) => k.opacity !== undefined)) {
+      children.push(`<animate attributeName="opacity" values="${values((k) => Number(k.opacity ?? 1))}" keyTimes="${keyTimes}" dur="${duration}s" repeatCount="${repeat}" fill="${fill}"${spl}/>`)
+    }
+    if (children.length === 0) continue
+    const element = findSvgElement(animated, track.id)
+    if (!element) throw new Error(`Element "${track.id}" disappeared while building the animation.`)
+    animated = insertInto(animated, element, children)
+  }
+  for (const draw of draws) {
+    const from = Number(draw.from ?? 0), to = Number(draw.to ?? 1)
+    animated = patchSvgElement(animated, draw.id, { pathLength: '1', 'stroke-dasharray': '1', 'stroke-dashoffset': '1' }, { strict: true })
+    const element = findSvgElement(animated, draw.id)
+    if (!element) throw new Error(`Element "${draw.id}" disappeared while building the draw-on animation.`)
+    const anim = `<animate attributeName="stroke-dashoffset" values="1;1;0;0" keyTimes="0;${from};${to};1" dur="${duration}s" repeatCount="${repeat}" fill="${fill}"/>`
+    animated = insertInto(animated, element, [anim])
+  }
+
+  // --- raster frames ---
+  const frameCount = Math.max(2, Math.round(duration * fps))
+  const framesDir = join(dir, 'frames')
+  mkdirSync(framesDir, { recursive: true })
+  for (let i = 0; i < frameCount; i++) {
+    const t = i / (frameCount - 1)
+    let frame = svg
+    for (const track of tracks) {
+      const state = sampleTrack(track.keys ?? [], t, track.easing ?? 'ease-in-out')
+      frame = patchSvgElement(frame, track.id, {
+        transform: frameTransform(state, centerOf(track.id)),
+        opacity: String(state.opacity),
+      })
+    }
+    for (const draw of draws) {
+      const from = Number(draw.from ?? 0), to = Number(draw.to ?? 1)
+      const p = to === from ? 1 : Math.max(0, Math.min(1, (t - from) / (to - from)))
+      frame = patchSvgElement(frame, draw.id, { pathLength: '1', 'stroke-dasharray': '1', 'stroke-dashoffset': String(1 - p) })
+    }
+    const frameSvg = join(framesDir, `frame-${String(i).padStart(4, '0')}.svg`)
+    writeFileSync(frameSvg, frame)
+    await rasterizeSvg(frameSvg, join(framesDir, `frame-${String(i).padStart(4, '0')}.png`), width, signal)
+  }
+  return { animated, framesDir, frameCount, fps, duration, loop }
+}
+
+/** ffmpeg assembly of a raster frame sequence into GIF (palette) or MP4. */
+async function framesToVideo(framesDir, frameCount, fps, outPath, format, loop, signal) {
+  const pattern = join(framesDir, 'frame-%04d.png')
+  if (format === 'gif') {
+    await runMedia('ffmpeg', [
+      '-y', '-framerate', String(fps), '-i', pattern,
+      '-vf', 'split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3',
+      '-loop', loop ? '0' : '-1', outPath,
+    ], { signal, timeoutMs: 180000 })
+  } else {
+    await runMedia('ffmpeg', [
+      '-y', '-framerate', String(fps), '-i', pattern,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath,
+    ], { signal, timeoutMs: 180000 })
+  }
+}
+
+/**
+ * Shared xfade timeline builder: each item holds `hold` seconds fully visible;
+ * consecutive items crossfade for `tween` seconds. Returns ffmpeg input args,
+ * the filter graph, and the total duration.
+ */
+function xfadeTimeline(items, tween, transition, width, height, fps) {
+  const args = []
+  const filters = []
+  const n = items.length
+  const effective = items.map((item, i) => item.hold + (n === 1 ? 0 : i === 0 || i === n - 1 ? tween : 2 * tween))
+  items.forEach((item, i) => {
+    args.push(...item.inputArgs(effective[i]))
+    // A `pre` filter may be a factory: Ken Burns needs the effective clip
+    // length to know how many frames to synthesize.
+    const pre = typeof item.pre === 'function' ? item.pre(effective[i]) : item.pre
+    filters.push(`[${i}:v]${pre ? `${pre},` : ''}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p[v${i}]`)
+  })
+  if (n === 1) return { args, filter: filters.join(';'), total: items[0].hold, last: '[v0]' }
+  let offset = 0
+  let prev = '[v0]'
+  for (let i = 1; i < n; i++) {
+    offset += items[i - 1].hold
+    const out = i === n - 1 ? '[vout]' : `[x${i}]`
+    filters.push(`${prev}[v${i}]xfade=transition=${transition}:duration=${tween}:offset=${offset}${out}`)
+    prev = out
+    offset += tween
+  }
+  const total = items.reduce((sum, item) => sum + item.hold, 0) + (n - 1) * tween
+  return { args, filter: filters.join(';'), total, last: '[vout]' }
+}
+
+// ---------------------------------------------------------------------------
+// Background jobs: long device work that does not block the conversation
+// ---------------------------------------------------------------------------
+
+/** Live Tiiny jobs, mirrored for the in-conversation "waiting on" card. */
+const tiinyJobs = new Map()
+
+function formatEta(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return null
+  const seconds = Math.max(1, Math.round(ms / 1000))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  if (minutes < 60) return rest === 0 ? `${minutes}m` : `${minutes}m ${rest}s`
+  const hours = Math.floor(minutes / 60)
+  return `${hours}h ${minutes % 60}m`
+}
+
+/**
+ * Track one device task: poll it, publish a progress line with a live ETA into
+ * the job projection, and return the settled artifacts.
+ */
+async function pollDeviceTask(config, port, taskId, { stage, index, total, onProgress, signal, timeoutMs = HUNYUAN_STAGE_TIMEOUT_MS }) {
+  const started = Date.now()
+  let lastLine = ''
+  const deadline = started + timeoutMs
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error('aborted')
+    const status = await call(config, `/v1/tasks/${taskId}`, { port, auth: false, timeoutMs: 15000, signal })
+    const data = status?.data ?? {}
+    // ETA only from reported step counts: many stages park at a coarse percent
+    // until they finish, and extrapolating from that produces nonsense
+    // (minutes of "ETA" on a 30-second stage).
+    const step = /step\s+(\d+)\s*\/\s*(\d+)/i.exec(data.message ?? '')
+    let fraction = null
+    let eta = null
+    if (step) {
+      fraction = Math.min(1, Number(step[1]) / Math.max(1, Number(step[2])))
+      const elapsed = Date.now() - started
+      if (fraction > 0.01 && fraction < 1) eta = (elapsed * (1 - fraction)) / fraction
+    } else if (typeof data.progress === 'number') {
+      fraction = Math.min(1, data.progress / 100)
+    }
+    const percent = fraction === null ? (data.progress ?? 0) : Math.round(fraction * 100)
+    const line = [
+      `${stage} ${percent}%`,
+      step ? `(${data.message.match(/step\s+\d+\s*\/\s*\d+/i)?.[0] ?? ''})` : null,
+      eta === null ? null : `ETA ${formatEta(eta)}`,
+      `stage ${index}/${total}`,
+    ].filter(Boolean).join(' · ')
+    if (line !== lastLine) {
+      lastLine = line
+      onProgress?.({ line, stage, index, total, percent, eta, message: data.message ?? null })
+    }
+    if (data.status === 'completed') {
+      const listed = await call(config, `/v1/tasks/${taskId}/artifacts`, { port, auth: false, timeoutMs: 15000, signal })
+      return { taskId, artifacts: listed?.data?.artifacts ?? [] }
+    }
+    if (data.status === 'failed' || data.error) {
+      throw new Error(`Hunyuan3D ${stage} failed: ${data.error ?? data.message ?? 'unknown error'}`)
+    }
+    await sleep(2500)
+  }
+  throw new Error(`Hunyuan3D ${stage} timed out after ${Math.round(timeoutMs / 60000)} minutes.`)
+}
+
+/**
+ * Register long work as a background job when the platform provides a job
+ * registry; otherwise run it detached with the same tracked progress. Returns
+ * the tracked job id immediately.
+ */
+/**
+ * Register long device work as a background job.
+ *
+ * With a job registry mounted (every conversation) the job is registered there,
+ * so it appears in the session Jobs list with stop and completion handling.
+ * Registration needs an owner session only when there is a live agent; a
+ * registry that does not serve this caller (a headless harness with no job
+ * controller) is a reason to run detached, never to drop the work.
+ *
+ * The id the tool returns is the registry's id, so callers can use job_output,
+ * job_kill, tiiny_jobs and the Jobs UI on the same job. The in-plugin mirror is
+ * kept only for the Waiting-on-Tiiny strip and jobs registered before this
+ * change; finished entries are dropped once their file is gone and the grace
+ * period has passed.
+ */
+function startTiinyJob(ctx, exec, { kind, label, sessionId, work }) {
+  const localId = `tiiny-${randomUUID().replace(/-/g, '').slice(0, 12)}`
+  const controller = new AbortController()
+  const entry = {
+    id: localId,
+    kind,
+    label,
+    sessionId: sessionId ?? null,
+    status: 'running',
+    progress: 'starting',
+    percent: null,
+    eta: null,
+    startedAt: Date.now(),
+    finishedAt: null,
+    result: null,
+    error: null,
+    cancel: () => controller.abort(),
+  }
+  tiinyJobs.set(localId, entry)
+  const onProgress = (update) => {
+    entry.progress = update.line
+    entry.percent = update.percent ?? null
+    entry.eta = update.eta ?? null
+    entry.progressAt = Date.now()
+    if (typeof update.onJob === 'function') update.onJob(update.line)
+    try { update.publish?.(update.line) } catch { /* projection is best effort */ }
+  }
+
+  const settle = (outcome) => {
+    entry.status = outcome.status
+    entry.finishedAt = Date.now()
+    if (outcome.status === 'completed') { entry.result = outcome.result ?? null; entry.resultPath = /saved: (\S+)/.exec(entry.result ?? '')?.[1] ?? null }
+    else entry.error = outcome.detail ?? outcome.error ?? 'failed'
+    // Keep the finished entry in the strip briefly; drop it for good once the
+    // saved file is gone or the grace period has passed.
+    // A finished job leaves the strip once its file has been delivered (or no
+    // longer exists) and a short grace period has passed, so a burst of speech
+    // does not fill the card with stale rows.
+    const finishSweep = () => {
+      const gracePassed = Date.now() - entry.finishedAt > 30000
+      const fileGone = !entry.resultPath || !existsSync(entry.resultPath)
+      if (gracePassed && (entry.delivered || fileGone)) {
+        tiinyJobs.delete(entry.id)
+        if (entry.previousId) tiinyJobs.delete(entry.previousId)
+      } else {
+        setTimeout(finishSweep, 15000)
+      }
+    }
+    setTimeout(finishSweep, 30000)
+  }
+
+  const runWork = async (job = null) => {
+    const publish = job ? (line) => job.updateProgress(line) : null
+    try {
+      const result = await work({ signal: controller.signal, onProgress: (u) => onProgress({ ...u, publish }) })
+      job?.append(`done: ${result ?? ''}\n`, { channel: 'stdout' })
+      const outcome = { status: 'completed', result: typeof result === 'string' ? result : undefined }
+      settle(outcome)
+      return outcome
+    } catch (error) {
+      const aborted = controller.signal.aborted
+      const detail = aborted ? 'cancelled' : String(error?.message ?? error)
+      job?.append(`${detail}\n`, { channel: 'stderr' })
+      const outcome = { status: aborted ? 'killed' : 'failed', detail }
+      settle(outcome)
+      return outcome
+    }
+  }
+
+  const jobs = ctx.get('jobs')
+  // The registry id, captured when the (synchronous) run hook receives it.
+  let currentId = null
+  if (jobs) {
+    const owner = exec.agent ? (exec.agent.id ?? exec.agent.session?.id ?? exec.agent.sessionId) : undefined
+    // `jobs.start` runs the run hook synchronously, so the registry id is known
+    // before it returns; the mirror picks it up inside the hook immediately and
+    // the provisional id keeps resolving for anything that read it earlier.
+    try {
+      jobs.start({
+        kind: 'tiiny',
+        label,
+        ...(owner === undefined ? {} : { owner }),
+        run(job) {
+          entry.previousId ??= localId
+          entry.id = job.id
+          currentId = job.id
+          tiinyJobs.set(job.id, entry)
+          return {
+            cancel: (reason) => { controller.abort(); entry.cancelReason = reason ?? null },
+            done: runWork(job),
+          }
+        },
+      })
+    } catch (error) {
+      // A registry that cannot serve this caller means a detached run, not a
+      // failure: the work is still tracked and reported. A stale mirror key
+      // from a half-registered job is dropped below.
+      if (entry.id !== localId) tiinyJobs.delete(entry.id)
+      entry.id = localId
+      currentId = null
+      entry.previousId = undefined
+      tiinyJobs.set(localId, entry)
+      entry.progress = `running without the job registry (${String(error?.message ?? error).slice(0, 120)})`
+    }
+  }
+
+  if (currentId === null) {
+    void runWork()
+    return localId
+  }
+  // A registered job runs through its registry hook; return the registry's id
+  // so job_output, job_kill, the Jobs list and tiiny_jobs all name one job.
+  return currentId
+}
+
+/** Mark a job's finished card as delivered so the strip can drop it. */
+function markTiinyDelivered(id) {
+  const entry = findTiinyJob(id)
+  if (entry) entry.delivered = true
+}
+
+/** Find a tracked entry by registry id or by the provisional id it started with. */
+function findTiinyJob(id) {
+  const wanted = String(id ?? '').trim()
+  const entry = tiinyJobs.get(wanted)
+  if (entry) return entry
+  if (!wanted) return null
+  for (const candidate of tiinyJobs.values()) if (candidate.id === wanted || candidate.previousId === wanted) return candidate
+  return null
+}
+
+function formatTiinyJob(entry) {
+  const lines = [
+    `Job ${entry.id} [${entry.kind}] — ${entry.status}`,
+    `  ${entry.label}`,
+    // Device progress lines already end with their own ETA; only append one when
+    // the progress text carries none, so the two can never print twice.
+    `  progress: ${entry.progress || 'starting'}${entry.eta && !/ETA\s/i.test(entry.progress ?? '') ? ` · ETA ${formatEta(entry.eta)}` : ''}`,
+    `  elapsed: ${Math.round(((entry.finishedAt ?? Date.now()) - entry.startedAt) / 1000)}s`,
+  ]
+  if (entry.result) lines.push(`  result: ${entry.result}`)
+  if (entry.error) lines.push(`  error: ${entry.error}`)
+  if (entry.status === 'running') lines.push(`  (it will announce completion; check again with tiiny_jobs job_id="${entry.id}")`)
+  return lines.join('\n')
+}
+
+function publicTiinyJob(entry) {
+  return {
+    id: entry.id,
+    kind: entry.kind,
+    label: entry.label,
+    status: entry.status,
+    progress: entry.progress,
+    percent: entry.percent,
+    etaMs: entry.eta ?? null,
+    eta: entry.eta ? formatEta(entry.eta) : null,
+    startedAt: entry.startedAt,
+    finishedAt: entry.finishedAt,
+    result: entry.result,
+    error: entry.error,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Model-facing tools
+// ---------------------------------------------------------------------------
+
+function params(properties = {}, required = []) {
+  return { type: 'object', additionalProperties: false, properties, required }
+}
+
+function textTool({ name: toolName, description, parameters, execute }) {
+  return {
+    name: toolName,
+    description,
+    parameters,
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args, exec) {
+      return await execute(args ?? {}, exec)
+    },
+  }
+}
+
+function formatStatus(address, npu, running, hardware) {
+  const lines = [`Tiiny status — ${address}`]
+  if (npu) {
+    lines.push(`NPU: ${npu.npu_used}/${npu.npu_total} used (${npu.npu_available} free)`)
+    if (!npu.models?.length) lines.push('Loaded models: none')
+    else {
+      lines.push('Loaded models:')
+      for (const model of npu.models) lines.push(`- ${model.model_id} — ${model.npu_usage}% NPU, ${model.status}`)
+    }
+  }
+  if (running?.pending?.length) lines.push(`Pending: ${running.pending.join(', ')}`)
+  if (hardware) {
+    const cpu = hardware.cpu?.total_percent
+    const mem = hardware.memory?.usage_percent
+    const device = hardware.devices?.[0]
+    if (typeof cpu === 'number') lines.push(`CPU: ${cpu.toFixed(1)}%`)
+    if (typeof mem === 'number') lines.push(`RAM: ${mem.toFixed(1)}%`)
+    if (device && typeof device.util_percent === 'number') {
+      lines.push(`GPU/NPU device: ${device.util_percent.toFixed(1)}% util, ${Math.round(device.mem_used_mb)}/${Math.round(device.mem_total_mb)} MiB`)
+    }
+  }
+  return lines.join('\n')
+}
+
+function formatInstalled(models) {
+  const list = models?.data ?? []
+  if (!list.length) return 'No installed models.'
+  const lines = [`Installed models (${list.length}):`]
+  for (const model of list) {
+    const bits = [model.type, model.params, typeof model.size === 'number' ? `${(model.size / 1024 ** 3).toFixed(1)} GiB` : null].filter(Boolean)
+    lines.push(`- ${model.id ?? model.model_id} (${bits.join(', ')})`)
+  }
+  return lines.join('\n')
+}
+
+function formatStore(models, limit = 40) {
+  const all = Array.isArray(models) ? models : []
+  if (!all.length) return 'No models in the store.'
+  const list = all.slice(0, limit)
+  const lines = [`Store models (${all.length} total, showing ${list.length}):`]
+  for (const model of list) lines.push(`- ${model.fullname ?? model.name} (${model.type ?? 'unknown'})`)
+  if (all.length > list.length) lines.push(`… ${all.length - list.length} more.`)
+  return lines.join('\n')
+}
+
+function formatRunning(running) {
+  const list = running?.instances?.running ?? []
+  if (!list.length) return 'No models are running.'
+  const lines = [`Running models (${list.length}):`]
+  for (const instance of list) lines.push(`- ${instance.model_id} — ${instance.status}, port ${instance.port ?? '?'}`)
+  return lines.join('\n')
+}
+
+/** Test-only introspection of the job mirror, ETA formatter, and image pre-passes. */
+export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput }
+
+/** Speech tool registration, exported so a test can run it against a real job registry. */
+export const __jobTesting = { registerSpeechTools, registerSpeechRunTool, startTiinyJob }
+
+/** Speech engine internals for tests: pure helpers plus the real device calls. */
+export const __speechTesting = {
+  speechInstances, pickSpeechModel, resolveVoiceRequest, synthesize, saveVoice,
+  readVoiceLibrary, findVoice, prepareReference, validateSpeechArgs, speechModes, nameSampleText,
+  voiceRequestModes, sniffAudioMediaType, normalizeVoiceName, runSpeechTool, speechCall, speechTargets,
+  readySpeechState, prepareSpeechDevice, deviceIsBusy, renderDescribedVoice,
+}
+
+/**
+ * The voice library a conversation reads and writes: its own workspace's
+ * `tiiny-voices/`, or the configured store when a plugin instance names one.
+ */
+async function conversationVoiceLibrary(child, exec, config) {
+  if (config.voicesDir) return config.voicesDir
+  if (exec?.agent && child.workingDirectory) {
+    try {
+      return join(await child.workingDirectory.ensure(exec.agent, exec.signal), 'tiiny-voices')
+    } catch { /* fall back to the default store */ }
+  }
+  return null
+}
+
+/**
+ * Speech tools, runnable from the conversation or, headless, from the harness
+ * itself through `tiiny_speech_run` and the job system.
+ *
+ * The Tiiny is a shared device: speech prefers a speech model that is already
+ * running, and loads one only when the device is otherwise idle, without touching
+ * the NPU, and only loads a model on an otherwise idle device. See
+ * prepareSpeechDevice for the one place a load (and so an eviction) can happen.
+ */
+function registerSpeechTools(child, config) {
+  child.tools.register({
+    name: 'tiiny_speech_design',
+    description: 'Speak text in a voice described in plain words (voice design): the Tiiny synthesizes a voice from gender, age, timbre, pitch, pace, accent, emotion and delivery. '
+      + 'Pass name whenever the user may want the voice again: it is saved to the voice library and reused later with tiiny_speech voice=<name> (the design model re-renders the same voice from the stored description). '
+      + 'Omit name only for a one-off audition. Needs a running voice-design model; on a shared device one is loaded only when the NPU is otherwise idle. Returns the saved audio path, duration and audio format; runs in the background by default.',
+    parameters: params({
+      text: { type: 'string', description: 'What to speak. For an audition, one or two short sentences are enough.' },
+      describe: { type: 'string', description: 'Natural-language voice description: gender, age, timbre, pitch, pace, accent/region, emotion, energy, and delivery. Example: "A warm mature woman in her sixties, low smoky alto, slow and deliberate, calm and reassuring like a late-night radio host."' },
+      name: { type: 'string', description: 'Saved-voice name (lowercase letters, digits, dashes, underscores), e.g. "narrator-alto". Saved voices are reused by name. Pass it whenever the user wants this voice again.' },
+      ...SPEECH_ARGS,
+    }, ['text']),
+    output: { schema: speechResultSchema(), render: (_args, value) => renderSpeechResult(value), presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}) },
+    async execute(args, exec) {
+      const text = String(args.text ?? '').trim()
+      if (!text) throw new Error('text is required.')
+      const request = resolveVoiceRequest(args, await conversationVoiceLibrary(child, exec, config))
+      if (!request) throw new Error('Describe the voice with describe, or pass voice=<saved name> or preset=<name>.')
+      return await runSpeechTool(child, exec, config, { request: { ...request, text }, args, kind: 'speech', label: `Voice: ${text.slice(0, 60)}` })
+    },
+  })
+
+  child.tools.register({
+    name: 'tiiny_speech',
+    description: 'Speak text on the Tiiny in a voice you choose: a saved voice by name (voice=<name>, from tiiny_speech_design), a preset the model ships (preset, see tiiny_speech_voices), or a style instruction on a preset (instructions). '
+      + 'For a brand-new voice described in words, use tiiny_speech_design (it saves the voice by name), then reuse that name here. '
+      + 'The Tiiny is shared: presets need a speech model loaded, and one is only loaded automatically when no other model is (pass force: true to evict). '
+      + 'Returns the saved audio path and duration; runs in the background by default.',
+    parameters: params({
+      text: { type: 'string', description: 'What to speak.' },
+      voice: { type: 'string', description: 'Saved voice name (from tiiny_speech_design name=).' },
+      preset: { type: 'string', description: 'Preset/speaker name the model ships (see tiiny_speech_voices); for example F1-F5 and M1-M5 on Supertonic.' },
+      instructions: { type: 'string', description: 'Style instruction for a preset voice (emotion, pace, delivery), when the model supports it.' },
+      ...SPEECH_ARGS,
+    }, ['text']),
+    output: { schema: speechResultSchema(), render: (_args, value) => renderSpeechResult(value), presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}) },
+    async execute(args, exec) {
+      const text = String(args.text ?? '').trim()
+      if (!text) throw new Error('text is required.')
+      const request = resolveVoiceRequest(args, await conversationVoiceLibrary(child, exec, config))
+      // A designer argument means a new voice; a saved voice named in `voice`
+      // is a design too, and precisely what this tool should replay.
+      if (request && request.kind === 'design' && !request.savedVoice) {
+        throw new Error('Describing a new voice belongs in tiiny_speech_design (which can save it by name); tiiny_speech plays an existing voice.')
+      }
+      return await runSpeechTool(child, exec, config, { request: request ? { ...request, text } : null, args, kind: 'speech', label: `Speech: ${text.slice(0, 60)}` })
+    },
+  })
+
+  child.tools.register(textTool({
+    name: 'tiiny_speech_voices',
+    description: 'List what this Tiiny can speak with: the running speech models and their voice-control modes (design, clone, custom_voice), each model\'s preset/speaker names and languages, and the saved voice library. '
+      + 'Use it before choosing a preset or to see which saved voices exist.',
+    parameters: params({ model: { type: 'string', description: 'Optional running speech model id to detail.' } }),
+    async execute(args) {
+      const models = await speechInstances(config)
+      const voices = readVoiceLibrary(config.voicesDir ?? undefined)
+      const lines = []
+      if (models.length === 0) {
+        lines.push('No speech model is running on the device. Load one with tiiny_load (Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign for described voices, Supertone/supertonic-3 for presets).')
+      } else {
+        lines.push(`Running speech models (${models.length}):`)
+        for (const meta of models) {
+          const bits = [meta.id, `modes: ${meta.modes.join(', ') || 'none'}`, meta.supported.length ? `catalog: ${meta.supported.join(', ')}` : null, `port ${meta.port}`].filter(Boolean)
+          lines.push(`- ${bits.join(' | ')}`)
+          const extras = []
+          if (meta.speakers.length) extras.push(`presets: ${meta.speakers.slice(0, 24).join(', ')}`)
+          if (meta.languages.length) extras.push(`languages: ${meta.languages.join(', ')}`)
+          if (meta.sample_rate) extras.push(`${meta.sample_rate} Hz`)
+          if (extras.length) lines.push(`    ${extras.join(' · ')}`)
+        }
+      }
+      lines.push(formatVoiceLibrary(voices))
+      return lines.join('\n')
+    },
+  }))
+}
+
+/**
+ * Headless speech: the harness itself speaks, without a conversation, through
+ * the same engine and background-job path as the conversation tools.
+ */
+function registerSpeechRunTool(tools, child, config) {
+  tools.register({
+    name: 'tiiny_speech_run',
+    description: 'Speak text on the Tiiny without a conversation: run headless speech with the same voices as tiiny_speech (a saved voice by name, a preset, or a described voice). '
+      + 'Runs as a Tiiny background job, registered in the harness job registry, and its completion notice carries the saved audio path (background: false waits and returns it). '
+      + 'Use it for announcements, narration you will attach to a file, or a spoken version of something you produced.',
+    parameters: params({
+      text: { type: 'string', description: 'What to speak.' },
+      voice: { type: 'string', description: 'Saved voice name (from tiiny_speech_design).' },
+      preset: { type: 'string', description: 'Preset/speaker name a loaded speech model ships (see tiiny_speech_voices).' },
+      describe: { type: 'string', description: 'Describe a new voice in words instead of naming one, e.g. "a calm broadcaster, mid-range, unhurried".' },
+      instructions: { type: 'string', description: 'Style instruction for a preset voice.' },
+      ...SPEECH_ARGS,
+    }, ['text']),
+    output: { schema: speechResultSchema(), render: (_args, value) => renderSpeechResult(value), presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}) },
+    async execute(args, exec) {
+      const text = String(args.text ?? '').trim()
+      if (!text) throw new Error('text is required.')
+      const request = resolveVoiceRequest(args, config.voicesDir ?? null)
+      if (!request) throw new Error('Choose a voice: voice=<saved name>, preset=<name>, or describe=<words>.')
+      // A headless harness may mount only the job registry: fall back to the
+      // process working directory so the file still lands somewhere explicit.
+      const target = {
+        ...child,
+        workingDirectory: child.workingDirectory ?? { ensure: async () => process.cwd() },
+      }
+      return await runSpeechTool(target, exec ?? {}, config, { request: { ...request, text }, args, kind: 'speech', label: `Speech: ${text.slice(0, 60)}` })
+    },
+  })
+}
+
+export function apply(ctx, config = {}) {
+  ctx.tools.register(textTool({
+    name: 'tiiny_status',
+    description: 'Show the Tiiny Pocket device status: NPU utilization, loaded models, CPU/RAM, and hardware device health.',
+    parameters: params(),
+    async execute() {
+      const { address } = resolveConnection(config)
+      const [npu, running, hardware] = await Promise.all([
+        api(config, '/api/v1/models/npu/status'),
+        api(config, '/api/v1/models/running'),
+        api(config, '/api/v1/npu/status').catch(() => null),
+      ])
+      return formatStatus(address, npu, running, hardware)
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'tiiny_models',
+    description: 'List Tiiny models. view=installed (default) lists downloaded models, store lists the online catalogue, running lists loaded instances.',
+    parameters: params({
+      view: { type: 'string', enum: ['installed', 'store', 'running'], description: 'Which model list to return. Defaults to installed.' },
+      limit: { type: 'number', description: 'Maximum store entries to print. Defaults to 40.' },
+    }),
+    async execute(args) {
+      const view = args.view ?? 'installed'
+      if (view === 'store') {
+        const limit = Number.isFinite(args.limit) && args.limit > 0 ? Math.floor(args.limit) : 40
+        return formatStore(await api(config, '/api/v1/models/online_models'), limit)
+      }
+      if (view === 'running') return formatRunning(await api(config, '/api/v1/models/running'))
+      if (view === 'installed') return formatInstalled(await api(config, '/api/v1/models/'))
+      throw new Error(`Unknown view "${view}". Use installed, store, or running.`)
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'tiiny_load',
+    description: 'Load a downloaded Tiiny model into NPU memory. Loading runs asynchronously; use tiiny_status to watch progress.',
+    parameters: params({ model: { type: 'string', description: 'Model id, for example Qwen/Qwen3.6-35B-A3B.' } }, ['model']),
+    async execute(args) {
+      const model = String(args.model ?? '').trim()
+      if (!model) throw new Error('model is required.')
+      const result = await api(config, `/api/v1/models/${encodeURIComponent(model)}/start`, { method: 'POST' })
+      const note = typeof result === 'object' && result?.message ? result.message : JSON.stringify(result)
+      return `${note}\nLoading is asynchronous; poll tiiny_status until the model reports running.`
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'tiiny_unload',
+    description: 'Unload a running Tiiny model by id, or pass model="all" to unload every loaded model.',
+    parameters: params({ model: { type: 'string', description: 'Model id to unload, or "all".' } }, ['model']),
+    async execute(args) {
+      const model = String(args.model ?? '').trim()
+      if (!model) throw new Error('model is required (use "all" to unload everything).')
+      if (model.toLowerCase() === 'all') {
+        const result = await api(config, '/api/v1/models/unload_all', { method: 'POST' })
+        const stopped = result?.stopped_models ?? []
+        const failed = result?.failed_models ?? []
+        return `Stopped ${stopped.length} model(s)${stopped.length ? `: ${stopped.join(', ')}` : ''}.${failed.length ? ` Failed: ${failed.join(', ')}` : ''}`
+      }
+      const result = await api(config, `/api/v1/models/${encodeURIComponent(model)}/stop`, { method: 'POST' })
+      return result?.message ?? `Unloaded ${model}.`
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'tiiny_wifi',
+    description: 'Inspect or toggle Tiiny Wi-Fi. action=status|on|off|disconnect. Joining a new network must be done interactively with `tiiny wifi connect` in a terminal.',
+    parameters: params({
+      action: { type: 'string', enum: ['status', 'on', 'off', 'disconnect'], description: 'Wi-Fi action to perform.' },
+    }, ['action']),
+    async execute(args) {
+      const action = args.action ?? 'status'
+      if (action === 'status') return await runTiiny(['wifi', 'status'])
+      if (action === 'on' || action === 'off') return await runTiiny(['wifi', action, '-y'])
+      if (action === 'disconnect') return await runTiiny(['wifi', 'disconnect', '-y'])
+      throw new Error(`Unsupported action "${action}". Use status, on, off, or disconnect.`)
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'tiiny_jobs',
+    description: 'List this conversation\'s Tiiny background jobs with live progress, ETA, status and saved paths. '
+      + 'Pass job_id for one job; the id a speech or image tool returned is the harness job id, so job_output/job_kill accept it too. '
+      + 'Use this instead of guessing ids: a job started before a harness restart no longer exists.',
+    parameters: params({
+      job_id: { type: 'string', description: 'Optional job id to inspect.' },
+    }),
+    async execute(args, exec) {
+      const session = exec.agent?.id
+      const all = [...tiinyJobs.values()].filter((entry) => !entry.sessionId || entry.sessionId === session)
+      const wanted = args.job_id === undefined ? null : String(args.job_id).trim()
+      if (wanted !== null) {
+        const job = findTiinyJob(wanted) ?? all.find((entry) => entry.id === wanted)
+        if (!job) {
+          const current = all.length === 0 ? 'There are no Tiiny jobs in this conversation right now.' : `Current jobs: ${all.map((entry) => entry.id).join(', ')}.`
+          throw new Error(`No Tiiny job "${wanted}". ${current} A job started before a harness restart is gone; start it again.`)
+        }
+        return formatTiinyJob(job)
+      }
+      if (all.length === 0) return 'No Tiiny jobs in this conversation. Long runs start one automatically.'
+      return all.map(formatTiinyJob).join('\n\n')
+    },
+  }))
+
+  // -------------------------------------------------------------------------
+  // Headless speech: the harness can speak without a conversation.
+  // -------------------------------------------------------------------------
+  {
+    const speechChild = { get: (service) => ctx.get(service) }
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['workingDirectory'], (sessionCtx) => {
+        speechChild.workingDirectory = sessionCtx.workingDirectory
+      })
+    }
+    // The tool registry lives on the host context, not on the service stub.
+    registerSpeechRunTool(ctx.tools, speechChild, config)
+  }
+
+  // -------------------------------------------------------------------------
+  // Image tools: need the attachment store and the session working directory.
+  // -------------------------------------------------------------------------
+  ctx.inject(['attachments', 'workingDirectory'], (child) => {
+    child.tools.register({
+      name: 'tiiny_image_generate',
+      description: 'Generate an image on the Tiiny Pocket NPU (for example with Z-Image-Turbo or Qwen-Image). '
+        + 'Returns the saved file path and, on image-capable model routes, the image itself. '
+        + 'Omit model to auto-select a loaded image model; a needed model is loaded automatically, which may unload other models on the device. '
+        + 'Runs in the background by default and posts the finished image to the conversation. '
+        + 'Use tiiny_image_edit to modify an existing image instead.',
+      parameters: params({
+        prompt: { type: 'string', description: 'What to draw; be specific about subject, style, and composition.' },
+        model: { type: 'string', description: 'Device image model id (see tiiny_models). Omit to auto-select.' },
+        size: { type: 'string', description: 'Output size as WIDTHxHEIGHT, e.g. 1024x1024. Omit for the model default.' },
+        save_path: { type: 'string', description: 'Where to save the image, absolute or relative to the session working directory. Omit for tiiny-images/ under the working directory.' },
+        background: { type: 'boolean', description: 'Run in the background and return immediately (default true). The finished image is posted to the conversation automatically; pass false to wait and get it in this tool result.' },
+      }, ['prompt']),
+      output: {
+        schema: imageResultSchema(),
+        render: (_args, value) => renderImageResult(value),
+        presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const prompt = String(args.prompt ?? '').trim()
+        if (!prompt) throw new Error('prompt is required.')
+        const size = args.size === undefined ? undefined : String(args.size).trim()
+        if (size !== undefined && !/^\d{2,5}x\d{2,5}$/.test(size)) throw new Error('size must look like 1024x1024.')
+        const model = args.model ? String(args.model).trim() : null
+        const makeBody = (selected) => ({ model: selected, prompt, n: 1, ...(size === undefined ? {} : { size }) })
+        if (args.background !== false) {
+          const jobId = startTiinyJob(child, exec, {
+            kind: 'image',
+            label: `Image: ${prompt.slice(0, 70)}`,
+            sessionId: exec.agent?.id,
+            work: async ({ signal, onProgress }) => {
+              const result = await runImageOperation(config, { edit: false, model, signal, exec, makeBody, onProgress })
+              const finished = await finishImage(child, exec, result, { prompt, savePath: args.save_path, label: 'generate', background: true })
+              markTiinyDelivered(jobId)
+              return `Image saved: ${finished.path}`
+            },
+          })
+          return { status: 'running', jobId, notes: [] }
+        }
+        const result = await runImageOperation(config, { edit: false, model, signal: exec.signal, exec, makeBody })
+        return await finishImage(child, exec, result, { prompt, savePath: args.save_path, label: 'generate' })
+      },
+    })
+
+    child.tools.register({
+      name: 'tiiny_image_edit',
+      description: 'Modify an existing image on the Tiiny Pocket NPU using an edit-capable image model (for example Qwen-Image-2.1). '
+        + 'Give the source image file path and an instruction prompt; returns the saved edited image path and, on image-capable model routes, the image itself. '
+        + 'Z-Image-Turbo cannot edit. Omit model to auto-select an edit-capable model; a needed model is loaded automatically. '
+        + 'Runs in the background by default and posts the edited image to the conversation.',
+      parameters: params({
+        image_path: { type: 'string', description: 'Source image file (PNG/JPEG/WebP/GIF), absolute or relative to the session working directory.' },
+        prompt: { type: 'string', description: 'How to modify the image, e.g. "make the sky sunset orange".' },
+        model: { type: 'string', description: 'Device edit-capable image model id. Omit to auto-select.' },
+        save_path: { type: 'string', description: 'Where to save the edited image. Omit for tiiny-images/ under the working directory.' },
+        background: { type: 'boolean', description: 'Run in the background and return immediately (default true). The finished image is posted to the conversation automatically; pass false to wait and get it in this tool result.' },
+      }, ['image_path', 'prompt']),
+      output: {
+        schema: imageResultSchema(),
+        render: (_args, value) => renderImageResult(value),
+        presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const prompt = String(args.prompt ?? '').trim()
+        if (!prompt) throw new Error('prompt is required.')
+        const rawPath = String(args.image_path ?? '').trim()
+        if (!rawPath) throw new Error('image_path is required.')
+        if (!exec.agent) throw new Error('The Tiiny image tools require an agent session.')
+        const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
+        const sourcePath = resolve(cwd, rawPath)
+        let source
+        try {
+          source = readFileSync(sourcePath)
+        } catch (error) {
+          throw new Error(`Cannot read image_path "${sourcePath}": ${error?.message ?? error}`)
+        }
+        if (source.length > 32 * 1024 * 1024) throw new Error('The source image is larger than 32 MiB; downscale it first.')
+        const mediaType = sniffImageMediaType(source)
+        if (!mediaType) throw new Error('image_path must be a PNG/JPEG/WebP/GIF file.')
+        const model = args.model ? String(args.model).trim() : null
+        const editFile = { data: source, mediaType, name: basename(sourcePath) }
+        const makeBody = (selected) => ({ model: selected, prompt })
+        if (args.background !== false) {
+          const jobId = startTiinyJob(child, exec, {
+            kind: 'image',
+            label: `Edit image: ${prompt.slice(0, 60)}`,
+            sessionId: exec.agent?.id,
+            work: async ({ signal, onProgress }) => {
+              const result = await runImageOperation(config, { edit: true, model, signal, exec, editFile, makeBody, onProgress })
+              const finished = await finishImage(child, exec, result, { prompt, savePath: args.save_path, label: 'edit', background: true })
+              markTiinyDelivered(jobId)
+              return `Image saved: ${finished.path}`
+            },
+          })
+          return { status: 'running', jobId, notes: [] }
+        }
+        const result = await runImageOperation(config, { edit: true, model, signal: exec.signal, exec, editFile, makeBody })
+        return await finishImage(child, exec, result, { prompt, savePath: args.save_path, label: 'edit' })
+      },
+    })
+
+    child.tools.register({
+      name: 'tiiny_image_to_3d',
+      description: 'Turn an image into a textured 3D mesh (GLB) on the Tiiny Pocket using Hunyuan3D-2.1. '
+        + 'Runs the device pipeline shape → texture → export; takes several minutes. '
+        + 'Saves the painted .glb under tiiny-3d/ in the session working directory (or save_path) and returns its path. '
+        + 'The mesh is a file artifact, not an inline image; tell the user where it is and what it contains.',
+      parameters: params({
+        image_path: { type: 'string', description: 'Source image (PNG/JPEG/WebP/GIF), absolute or relative to the session working directory. A clean single subject on a plain background works best.' },
+        save_path: { type: 'string', description: 'Where to save the .glb, absolute or relative to the working directory. Omit for tiiny-3d/ under the working directory.' },
+        quality: { type: 'string', enum: ['fast', 'balance', 'quality'], description: 'Inference and asset quality tier. Omit for the device default (balance).' },
+        background: { type: 'boolean', description: 'Run as a background job and return immediately (default true). Progress and ETA appear in the conversation and the session Jobs list; note the saved path when it finishes.' },
+        preprocess: { type: 'boolean', description: 'Normalize contrast and isolate the subject before the 3D stages (default true). Turn off only when the input is already a clean, isolated cutout.' },
+      }, ['image_path']),
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['status'],
+          properties: {
+            status: { type: 'string', description: '"running" for a background job, otherwise "completed".' },
+            jobId: { type: 'string', description: 'Background job id, when the run is asynchronous.' },
+            path: { type: 'string', description: 'Absolute path of the saved GLB mesh (completed runs).' },
+            model: { type: 'string' },
+            bytes: { type: 'integer' },
+            notes: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.status === 'running'
+            ? [
+                `<job>${value.jobId}</job>`,
+                '<status>running</status>',
+                '<content>3D pipeline started in the background (shape → texture → export). The conversation is free; progress and ETA appear in the conversation card and the Jobs list, and its completion is announced automatically. To check on it, call tiiny_jobs with this exact job id (do not call job_output with no id).</content>',
+                ...(value.notes ?? []).map((note) => `<note>${note}</note>`),
+              ].join('\n')
+            : [
+                `<path>${value.path}</path>`,
+                '<type>3d-model</type>',
+                `<model>${value.model}</model>`,
+                `<content>model/gltf-binary mesh, ${value.bytes} bytes</content>`,
+                ...(value.notes ?? []).map((note) => `<note>${note}</note>`),
+              ].join('\n'),
+        }],
+        presentationMeta: (_args, value) => (value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const rawPath = String(args.image_path ?? '').trim()
+        if (!rawPath) throw new Error('image_path is required.')
+        if (!exec.agent) throw new Error('The Tiiny image tools require an agent session.')
+        const quality = args.quality === undefined ? undefined : String(args.quality)
+        if (quality !== undefined && !['fast', 'balance', 'quality'].includes(quality)) {
+          throw new Error('quality must be fast, balance, or quality.')
+        }
+        const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
+        const sourcePath = resolve(cwd, rawPath)
+        let source
+        try {
+          source = readFileSync(sourcePath)
+        } catch (error) {
+          throw new Error(`Cannot read image_path "${sourcePath}": ${error?.message ?? error}`)
+        }
+        const mediaType = sniffImageMediaType(source)
+        if (!mediaType) throw new Error('image_path must be a PNG/JPEG/WebP/GIF file.')
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+        const target = args.save_path
+          ? resolve(cwd, String(args.save_path))
+          : join(cwd, 'tiiny-3d', `tiiny-3d-${stamp}.glb`)
+
+        const run = async ({ signal, onProgress }) => {
+          const result = await runImageTo3D(config, {
+            image: source,
+            mediaType,
+            name: basename(sourcePath),
+            quality,
+            signal,
+            onProgress,
+            preprocess: args.preprocess !== false,
+          })
+          mkdirSync(dirname(target), { recursive: true })
+          writeFileSync(target, result.bytes)
+          await restoreChatModel(config, exec)
+          return `3D model saved: ${target} (${result.bytes.length} bytes)`
+        }
+
+        if (args.background === false) {
+          const result = await runImageTo3D(config, {
+            image: source, mediaType, name: basename(sourcePath), quality, signal: exec.signal,
+            preprocess: args.preprocess !== false,
+          })
+          mkdirSync(dirname(target), { recursive: true })
+          writeFileSync(target, result.bytes)
+          await restoreChatModel(config, exec)
+          return {
+            status: 'completed',
+            path: target,
+            model: result.model,
+            bytes: result.bytes.length,
+            notes: [...result.notes, 'Pipeline: shape → texture → export (textured GLB).'],
+          }
+        }
+        const jobId = startTiinyJob(child, exec, {
+          kind: '3d',
+          label: `3D model from ${basename(sourcePath)}`,
+          sessionId: exec.agent?.id,
+          work: run,
+        })
+        return { status: 'running', jobId, notes: ['Saved under tiiny-3d/ unless save_path was given.'] }
+      },
+    })
+
+    // -----------------------------------------------------------------------
+    // Speech: described and cloned voices on the device's TTS models
+    // -----------------------------------------------------------------------
+
+    registerSpeechTools(child, config)
+
+    // -----------------------------------------------------------------------
+    // Vector & motion studio
+    // -----------------------------------------------------------------------
+
+    const mediaStamp = () => new Date().toISOString().replace(/[:.]/g, '-')
+
+    async function mediaContext(exec) {
+      if (!exec.agent) throw new Error('The media tools require an agent session.')
+      const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
+      const mediaDir = join(cwd, 'tiiny-media')
+      mkdirSync(mediaDir, { recursive: true })
+      return { cwd, mediaDir }
+    }
+
+    function mediaSource(args, cwd, dir) {
+      if (typeof args.svg === 'string' && args.svg.trim()) {
+        const path = join(dir, 'source.svg')
+        writeFileSync(path, args.svg)
+        return path
+      }
+      const raw = String(args.svg_path ?? '').trim()
+      if (!raw) throw new Error('Provide svg (inline SVG text) or svg_path.')
+      const path = resolve(cwd, raw)
+      readFileSync(path)
+      return path
+    }
+
+    function mediaOut(args, cwd, mediaDir, label, extension) {
+      return args.save_path ? resolve(cwd, String(args.save_path)) : join(mediaDir, `${label}-${mediaStamp()}${extension}`)
+    }
+
+    async function videoPreview(dir, videoPath, format, duration, signal) {
+      if (format === 'gif') {
+        return [{ data: readFileSync(videoPath), mediaType: 'image/gif', name: 'preview.gif' }]
+      }
+      const png = join(dir, 'preview.png')
+      await runMedia('ffmpeg', ['-y', '-ss', String(Math.max(0, duration / 2)), '-i', videoPath, '-frames:v', '1', png], { signal })
+      return [{ data: readFileSync(png), mediaType: 'image/png', name: 'preview.png' }]
+    }
+
+    child.tools.register({
+      name: 'media_trace',
+      description: 'Trace a raster image into a clean SVG vector (color via vtracer, monochrome line art via potrace). '
+        + 'Saves the .svg and shows a rasterized preview inline. Good first step for logos, icons, and line art before animating.',
+      parameters: params({
+        image_path: { type: 'string', description: 'Source raster image, absolute or relative to the working directory.' },
+        mode: { type: 'string', enum: ['color', 'mono'], description: 'color = full-color vectorization; mono = thresholded line art. Default color.' },
+        filter_speckle: { type: 'integer', description: 'Discard patches smaller than this many pixels (default 4 color / 2 mono).' },
+        color_precision: { type: 'integer', description: 'Color mode: significant bits per channel 1-8 (default 6).' },
+        threshold: { type: 'integer', description: 'Mono mode: black/white threshold percent (default 60).' },
+        save_path: { type: 'string', description: 'Where to save the .svg. Omit for tiiny-media/ under the working directory.' },
+      }, ['image_path']),
+      output: {
+        schema: {
+          type: 'object', additionalProperties: false, required: ['path', 'mode', 'bytes'],
+          properties: {
+            path: { type: 'string' }, mode: { type: 'string' }, bytes: { type: 'integer' },
+            width: { type: 'integer', description: "The SVG's own width." },
+            height: { type: 'integer', description: "The SVG's own height." },
+            preview: { type: 'object', additionalProperties: false, properties: { width: { type: 'integer' }, height: { type: 'integer' } } },
+          },
+        },
+        render: (_args, value) => [{ type: 'text', text: `<path>${value.path}</path>\n<type>svg</type>\n<content>${value.mode} vector trace, ${value.bytes} bytes</content>` }],
+        presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const { cwd, mediaDir } = await mediaContext(exec)
+        const mode = args.mode ?? 'color'
+        if (!['color', 'mono'].includes(mode)) throw new Error('mode must be color or mono.')
+        const source = resolve(cwd, String(args.image_path ?? '').trim())
+        readFileSync(source)
+        const out = mediaOut(args, cwd, mediaDir, 'trace', '.svg')
+        mkdirSync(dirname(out), { recursive: true })
+        const dir = mediaTemp()
+        try {
+          if (mode === 'color') {
+            await runMedia('vtracer', [
+              source, out, '--preset', 'poster', '--hierarchical', 'stacked',
+              '-f', String(args.filter_speckle ?? 4), '-p', String(args.color_precision ?? 6),
+            ], { signal: exec.signal }).catch((error) => {
+              if (/ENOENT/.test(String(error?.message ?? error))) {
+                throw new Error('Color tracing needs `vtracer`, which is not installed. '
+                  + 'Install it (cargo install vtracer) or retry with mode: "mono", which uses potrace + ImageMagick.')
+              }
+              throw error
+            })
+          } else {
+            const pbm = join(dir, 'mono.pbm')
+            await runMedia('magick', [source, '-colorspace', 'Gray', '-threshold', `${args.threshold ?? 60}%`, pbm], { signal: exec.signal })
+            await runMedia('potrace', [pbm, '-s', '-t', String(args.filter_speckle ?? 2), '-o', out], { signal: exec.signal })
+          }
+          const preview = join(dir, 'preview.png')
+          await rasterizeSvg(out, preview, 512, exec.signal)
+          await deferMediaPreview(child, exec, [{ data: readFileSync(preview), mediaType: 'image/png', name: 'trace-preview.png' }], `SVG trace (${mode}): ${out}`)
+          // Report the vector's own geometry, not the 512px preview raster.
+          const size = svgIntrinsicSize(readFileSync(out, 'utf8'))
+          return { path: out, mode, bytes: readFileSync(out).length, preview: await pngSize(preview), ...(size === null ? {} : size) }
+        } finally {
+          rmSync(dir, { recursive: true, force: true })
+        }
+      },
+    })
+
+    child.tools.register({
+      name: 'media_svg_render',
+      description: 'Rasterize an SVG (inline SVG text or a file) to PNG at a chosen width. '
+        + 'Use it to preview SVG you authored, or to turn SVG into raster keys for animation and video.',
+      parameters: params({
+        svg: { type: 'string', description: 'Inline SVG markup. Alternative to svg_path.' },
+        svg_path: { type: 'string', description: 'Path to an .svg file, absolute or relative to the working directory.' },
+        width: { type: 'integer', description: 'Output width in pixels (default 1024); height follows aspect ratio.' },
+        height: { type: 'integer', description: 'Optional explicit height in pixels.' },
+        save_path: { type: 'string', description: 'Where to save the PNG. Omit for tiiny-media/.' },
+      }, []),
+      output: {
+        schema: {
+          type: 'object', additionalProperties: false, required: ['path', 'width', 'height', 'bytes'],
+          properties: { path: { type: 'string' }, width: { type: 'integer' }, height: { type: 'integer' }, bytes: { type: 'integer' } },
+        },
+        render: (_args, value) => [{ type: 'text', text: `<path>${value.path}</path>\n<type>image</type>\n<content>image/png image, ${value.width}x${value.height} px, ${value.bytes} bytes</content>` }],
+        presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const { cwd, mediaDir } = await mediaContext(exec)
+        const dir = mediaTemp()
+        try {
+          const source = mediaSource(args, cwd, dir)
+          const out = mediaOut(args, cwd, mediaDir, 'render', '.png')
+          mkdirSync(dirname(out), { recursive: true })
+          const width = Math.max(16, Math.min(4096, Number(args.width ?? 1024)))
+          await runMedia('rsvg-convert', ['-w', String(width), ...(args.height ? ['-h', String(args.height)] : []), '-o', out, source], { signal: exec.signal })
+          const size = await pngSize(out)
+          const bytes = readFileSync(out)
+          await deferMediaPreview(child, exec, [{ data: bytes, mediaType: 'image/png', name: basename(out) }], `SVG render: ${out}`)
+          return { path: out, width: size.width, height: size.height, bytes: bytes.length }
+        } finally {
+          rmSync(dir, { recursive: true, force: true })
+        }
+      },
+    })
+
+    child.tools.register({
+      name: 'media_svg_animate',
+      description: 'Animate an SVG: per-element keyframe tracks (translate x/y, rotate degrees, scale, opacity) plus stroke draw-on, '
+        + 'with easing and looping. Produces a standards-based animated .svg (SMIL) for the web AND a rendered GIF/MP4 preview shown inline. '
+        + 'Elements are addressed by their id attribute; give elements ids when authoring SVG.',
+      parameters: params({
+        svg: { type: 'string', description: 'Inline SVG markup. Alternative to svg_path.' },
+        svg_path: { type: 'string', description: 'Path to an .svg file.' },
+        tracks: {
+          type: 'array',
+          description: 'Keyframe tracks: [{id, easing?, keys: [{t: 0..1, x?, y?, rotate?, scale?, opacity?}]}]. t is normalized time.',
+          items: { type: 'object' },
+        },
+        draw: {
+          type: 'array',
+          description: 'Stroke draw-on: [{id, from?: 0..1, to?: 0..1}] reveals the stroke over that time window.',
+          items: { type: 'object' },
+        },
+        duration: { type: 'number', description: 'Seconds (default 3).' },
+        fps: { type: 'integer', description: 'Preview frame rate (default 24).' },
+        loop: { type: 'boolean', description: 'Loop the animation (default true).' },
+        format: { type: 'string', enum: ['gif', 'mp4'], description: 'Preview format (default gif).' },
+        width: { type: 'integer', description: 'Preview width in pixels (default 512).' },
+        save_path: { type: 'string', description: 'Where to save the animated .svg; the preview video saves beside it.' },
+      }, []),
+      output: {
+        schema: {
+          type: 'object', additionalProperties: false, required: ['svgPath', 'videoPath', 'format', 'duration', 'frames'],
+          properties: {
+            svgPath: { type: 'string' }, videoPath: { type: 'string' }, format: { type: 'string' },
+            duration: { type: 'number' }, frames: { type: 'integer' },
+          },
+        },
+        render: (_args, value) => [{ type: 'text', text: `<path>${value.svgPath}</path>\n<type>animation</type>\n<content>animated SVG + ${value.format} preview, ${value.duration}s, ${value.frames} frames</content>\n<path>${value.videoPath}</path>` }],
+        presentationMeta: (_args, value) => ({ path: value.svgPath }),
+      },
+      async execute(args, exec) {
+        const { cwd, mediaDir } = await mediaContext(exec)
+        const dir = mediaTemp()
+        try {
+          const source = mediaSource(args, cwd, dir)
+          const svg = readFileSync(source, 'utf8')
+          const format = args.format ?? 'gif'
+          if (!['gif', 'mp4'].includes(format)) throw new Error('format must be gif or mp4.')
+          const width = Math.max(16, Math.min(2048, Number(args.width ?? 512)))
+          const rendered = await renderAnimation(svg, args, { width, dir, signal: exec.signal })
+          const svgOut = mediaOut(args, cwd, mediaDir, 'animate', '.svg')
+          mkdirSync(dirname(svgOut), { recursive: true })
+          writeFileSync(svgOut, rendered.animated)
+          const videoOut = join(dirname(svgOut), `${basename(svgOut, '.svg')}.${format}`)
+          await framesToVideo(rendered.framesDir, rendered.frameCount, rendered.fps, videoOut, format, rendered.loop, exec.signal)
+          const preview = await videoPreview(dir, videoOut, format, rendered.duration, exec.signal)
+          await deferMediaPreview(child, exec, preview, `SVG animation (${rendered.duration}s): ${svgOut}`)
+          return { svgPath: svgOut, videoPath: videoOut, format, duration: rendered.duration, frames: rendered.frameCount }
+        } finally {
+          rmSync(dir, { recursive: true, force: true })
+        }
+      },
+    })
+
+    child.tools.register({
+      name: 'media_keyframes',
+      description: 'Assemble a keyframe sequence (images or SVGs, e.g. drawn keys or image-model generations) into an animated GIF/MP4 '
+        + 'with per-key hold times and crossfade tweening. Optionally also emits a sprite sheet. Shows a preview inline.',
+      parameters: params({
+        frames: { type: 'array', description: 'Ordered keyframe file paths (PNG/JPEG/WebP/SVG), absolute or relative to the working directory.', items: { type: 'string' } },
+        holds: { type: 'array', description: 'Hold seconds per keyframe (number or array; default 1 each).', items: { type: 'number' } },
+        tween: { type: 'number', description: 'Crossfade seconds between keys (default 0.5; 0 = hard cuts).' },
+        fps: { type: 'integer', description: 'Output frame rate (default 24).' },
+        width: { type: 'integer', description: 'Output width (default 512); height follows the first key.' },
+        format: { type: 'string', enum: ['gif', 'mp4'], description: 'Output format (default gif).' },
+        loop: { type: 'boolean', description: 'Loop GIF (default true).' },
+        sprite: { type: 'boolean', description: 'Also save a horizontal sprite sheet PNG (default false).' },
+        save_path: { type: 'string', description: 'Where to save the animation. Omit for tiiny-media/.' },
+      }, ['frames']),
+      output: {
+        schema: {
+          type: 'object', additionalProperties: false, required: ['path', 'format', 'duration', 'frames'],
+          properties: {
+            path: { type: 'string' }, format: { type: 'string' }, duration: { type: 'number' }, frames: { type: 'integer' },
+            spritePath: { type: 'string' },
+          },
+        },
+        render: (_args, value) => [{ type: 'text', text: `<path>${value.path}</path>\n<type>animation</type>\n<content>${value.frames} keyframes, ${value.duration}s ${value.format}</content>${value.spritePath ? `\n<path>${value.spritePath}</path>` : ''}` }],
+        presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const { cwd, mediaDir } = await mediaContext(exec)
+        const paths = Array.isArray(args.frames) ? args.frames.map((p) => resolve(cwd, String(p))) : []
+        if (paths.length === 0) throw new Error('frames must be a non-empty array of image paths.')
+        const format = args.format ?? 'gif'
+        if (!['gif', 'mp4'].includes(format)) throw new Error('format must be gif or mp4.')
+        const width = Math.max(16, Math.min(2048, Number(args.width ?? 512)))
+        const fps = Math.max(1, Math.min(60, Number(args.fps ?? 24)))
+        const tween = Math.max(0, Number(args.tween ?? 0.5))
+        const holds = paths.map((_, i) => {
+          const value = Array.isArray(args.holds) ? args.holds[i] : args.holds
+          return Math.max(0.1, Number(value ?? 1))
+        })
+        const dir = mediaTemp()
+        try {
+          const pngs = []
+          for (let i = 0; i < paths.length; i++) {
+            const png = join(dir, `key-${String(i).padStart(4, '0')}.png`)
+            if (/\.svg$/i.test(paths[i])) await rasterizeSvg(paths[i], png, width, exec.signal)
+            else await runMedia('magick', [paths[i], '-resize', `${width}x`, png], { signal: exec.signal })
+            pngs.push(png)
+          }
+          const first = await pngSize(pngs[0])
+          const items = pngs.map((png, i) => ({
+            hold: holds[i],
+            inputArgs: (dur) => ['-loop', '1', '-t', String(dur), '-i', png],
+          }))
+          const timeline = xfadeTimeline(items, tween, 'fade', width, first.height, fps)
+          const out = mediaOut(args, cwd, mediaDir, 'keyframes', `.${format}`)
+          mkdirSync(dirname(out), { recursive: true })
+          let filter = timeline.filter
+          let map = timeline.last
+          if (format === 'gif') {
+            filter += `;${timeline.last}split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3[g]`
+            map = '[g]'
+          }
+          await runMedia('ffmpeg', [
+            '-y', ...timeline.args, '-filter_complex', filter, '-map', map,
+            ...(format === 'gif' ? ['-loop', args.loop === false ? '-1' : '0'] : ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']),
+            out,
+          ], { signal: exec.signal, timeoutMs: 300000 })
+          let spritePath
+          if (args.sprite) {
+            spritePath = join(dirname(out), `${basename(out, `.${format}`)}-sheet.png`)
+            await runMedia('magick', ['montage', ...pngs, '-tile', `${pngs.length}x1`, '-geometry', '+0+0', '-background', 'none', spritePath], { signal: exec.signal })
+          }
+          const preview = await videoPreview(dir, out, format, timeline.total, exec.signal)
+          await deferMediaPreview(child, exec, preview, `Keyframe animation (${paths.length} keys, ${timeline.total}s): ${out}`)
+          return { path: out, format, duration: timeline.total, frames: paths.length, ...(spritePath ? { spritePath } : {}) }
+        } finally {
+          rmSync(dir, { recursive: true, force: true })
+        }
+      },
+    })
+
+    child.tools.register({
+      name: 'media_assemble',
+      description: 'Build a video timeline from clips and stills: per-clip duration, Ken Burns drift on images, crossfades, '
+        + 'optional audio track and subtitle burn-in. Returns the MP4 path and duration with an inline preview frame. '
+        + 'The glue for storybooks, slideshows, and lyric videos.',
+      parameters: params({
+        clips: {
+          type: 'array',
+          description: 'Ordered clips: [{path, duration?, trim_start?, ken_burns?}]. Images hold for duration (default 3s); videos use their length unless duration/trim given.',
+          items: { type: 'object' },
+        },
+        audio_path: { type: 'string', description: 'Optional audio track muxed under the video (trimmed to video length).' },
+        subtitles_path: { type: 'string', description: 'Optional .srt/.ass subtitles burned into the video.' },
+        width: { type: 'integer', description: 'Output width (default 1280).' },
+        height: { type: 'integer', description: 'Output height (default 720).' },
+        fps: { type: 'integer', description: 'Output frame rate (default 30).' },
+        tween: { type: 'number', description: 'Crossfade seconds between clips (default 0.5; 0 = cuts).' },
+        save_path: { type: 'string', description: 'Where to save the .mp4. Omit for tiiny-media/.' },
+      }, ['clips']),
+      output: {
+        schema: {
+          type: 'object', additionalProperties: false, required: ['path', 'duration', 'clips', 'bytes'],
+          properties: { path: { type: 'string' }, duration: { type: 'number' }, clips: { type: 'integer' }, bytes: { type: 'integer' } },
+        },
+        render: (_args, value) => [{ type: 'text', text: `<path>${value.path}</path>\n<type>video</type>\n<content>mp4, ${value.duration}s, ${value.clips} clips, ${value.bytes} bytes</content>` }],
+        presentationMeta: (_args, value) => (value && value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const { cwd, mediaDir } = await mediaContext(exec)
+        const clips = Array.isArray(args.clips) ? args.clips : []
+        if (clips.length === 0) throw new Error('clips must be a non-empty array.')
+        const width = Math.max(16, Math.min(3840, Number(args.width ?? 1280)))
+        const height = Math.max(16, Math.min(2160, Number(args.height ?? 720)))
+        const fps = Math.max(1, Math.min(60, Number(args.fps ?? 30)))
+        const tween = Math.max(0, Number(args.tween ?? 0.5))
+        const dir = mediaTemp()
+        try {
+          const items = []
+          for (const clip of clips) {
+            const path = resolve(cwd, String(clip.path ?? ''))
+            readFileSync(path)
+            const isVideo = /\.(mp4|webm|mov|mkv)$/i.test(path)
+            let source = path
+            if (/\.svg$/i.test(path)) {
+              source = join(dir, `clip-${items.length}.png`)
+              await rasterizeSvg(path, source, width, exec.signal)
+            }
+            if (isVideo) {
+              const probed = await mediaDuration(path)
+              const trim = Number(clip.trim_start ?? 0)
+              const dur = Math.max(0.2, Number(clip.duration ?? Math.max(0.2, probed - trim)))
+              items.push({
+                hold: dur,
+                inputArgs: (d) => ['-ss', String(trim), '-t', String(d), '-i', path],
+              })
+            } else {
+              const dur = Math.max(0.2, Number(clip.duration ?? 3))
+              items.push({
+                hold: dur,
+                // Ken Burns: `zoompan` emits `d` frames per input frame, so feed
+                // it ONE still (no -loop) and let it generate the whole hold at
+                // the output fps. `z` is driven by `on` (the output frame index)
+                // rather than `zoom`: `min(zoom+delta, …)` is an accumulator
+                // that never advances when every source frame is identical,
+                // which made the pan a silent no-op.
+                inputArgs: (d) => (clip.ken_burns
+                  ? ['-i', source]
+                  : ['-loop', '1', '-t', String(d), '-i', source]),
+                pre: clip.ken_burns
+                  ? (d) => {
+                    // `zoompan` must synthesize one more frame than the hold
+                    // needs: the following `fps` filter drops a trailing frame,
+                    // so N+1 frames here yield exactly N in the output.
+                    const frames = Math.max(2, Math.round(d * fps)) + 1
+                    const rate = 0.3 / frames
+                    return `zoompan=z='min(1.0+${rate.toFixed(6)}*on,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${width}x${height}:fps=${fps}`
+                  }
+                  : undefined,
+              })
+            }
+          }
+          const timeline = xfadeTimeline(items, tween, 'fade', width, height, fps)
+          let filter = timeline.filter
+          let map = timeline.last
+          if (args.subtitles_path) {
+            const sub = resolve(cwd, String(args.subtitles_path)).replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'").replace(/,/g, '\\,')
+            filter += `;${timeline.last}subtitles='${sub}'[vsub]`
+            map = '[vsub]'
+          }
+          const out = mediaOut(args, cwd, mediaDir, 'assemble', '.mp4')
+          mkdirSync(dirname(out), { recursive: true })
+          const ffmpegArgs = ['-y', ...timeline.args]
+          if (args.audio_path) ffmpegArgs.push('-i', resolve(cwd, String(args.audio_path)))
+          ffmpegArgs.push('-filter_complex', filter, '-map', map)
+          if (args.audio_path) ffmpegArgs.push('-map', `${items.length}:a`, '-c:a', 'aac', '-shortest')
+          ffmpegArgs.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out)
+          await runMedia('ffmpeg', ffmpegArgs, { signal: exec.signal, timeoutMs: 600000 })
+          const duration = await mediaDuration(out)
+          const preview = await videoPreview(dir, out, 'mp4', duration, exec.signal)
+          await deferMediaPreview(child, exec, preview, `Assembled video (${duration.toFixed(1)}s, ${items.length} clips): ${out}`)
+          return { path: out, duration, clips: items.length, bytes: readFileSync(out).length }
+        } finally {
+          rmSync(dir, { recursive: true, force: true })
+        }
+      },
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // Web UI backend: /tiiny/api/*
+  // -------------------------------------------------------------------------
+  ctx.inject(['webServer'], (child) => {
+    child.effect(() => child.webServer.register({
+      kind: 'prefix',
+      path: '/tiiny/api',
+      handler: async (req, res) => {
+        const send = (status, data) => {
+          const text = JSON.stringify(data)
+          res.writeHead(status, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(text),
+            'Cache-Control': 'no-store',
+          })
+          res.end(text)
+        }
+        const readBody = async () => {
+          let text = ''
+          for await (const chunk of req) text += chunk
+          if (!text) return {}
+          try { return JSON.parse(text) } catch { return {} }
+        }
+        try {
+          const url = new URL(req.url ?? '/', 'http://localhost')
+          const route = url.pathname.slice('/tiiny/api'.length) || '/'
+          if (req.method === 'GET' && (route === '/' || route === '/summary')) {
+            return send(200, await buildSummary(ctx, config))
+          }
+          if (req.method === 'GET' && route === '/files') {
+            // Saved voices and the voice studio's renders, for the client's
+            // players. Only audio under a voice library directory is served.
+            const wanted = String(url.searchParams.get('path') ?? '')
+            const libraryRoot = voiceDirFor(config.voicesDir ?? null)
+            const allowed = [libraryRoot, join(libraryRoot, 'renders')]
+            const resolved = resolve(wanted)
+            if (!allowed.some((root) => resolved === root || resolved.startsWith(`${root}${sep}`))) return send(403, { error: 'path outside the voice folders' })
+            let bytes
+            try { bytes = readFileSync(resolved) } catch { return send(404, { error: 'not found' }) }
+            res.writeHead(200, { 'Content-Type': sniffAudioMediaType(bytes), 'Content-Length': bytes.length, 'Cache-Control': 'no-store' })
+            return res.end(bytes)
+          }
+          if (req.method === 'GET' && route === '/voices') {
+            return send(200, { voices: readVoiceLibrary(config.voicesDir ?? undefined) })
+          }
+          if (req.method === 'GET' && route === '/speech/models') {
+            return send(200, { models: await speechInstances(config) })
+          }
+          if (req.method === 'GET' && route === '/jobs') {
+            const session = url.searchParams.get('session')
+            // One entry per job: a registered job is mirrored under both its
+            // provisional and registry ids while it starts.
+            const seen = new Set()
+            const jobs = []
+            for (const entry of tiinyJobs.values()) {
+              if (seen.has(entry)) continue
+              seen.add(entry)
+              if (session && entry.sessionId !== null && entry.sessionId !== session) continue
+              jobs.push(publicTiinyJob(entry))
+            }
+            return send(200, { jobs })
+          }
+          if (req.method !== 'POST') return send(405, { error: 'method_not_allowed' })
+          const body = await readBody()
+          if (route === '/load') {
+            const model = String(body.model ?? '').trim()
+            if (!model) return send(400, { error: 'model is required' })
+            return send(200, await api(config, `/api/v1/models/${encodeURIComponent(model)}/start`, { method: 'POST' }))
+          }
+          if (route === '/unload') {
+            const model = String(body.model ?? '').trim()
+            if (!model) return send(400, { error: 'model is required' })
+            if (model.toLowerCase() === 'all') {
+              return send(200, await api(config, '/api/v1/models/unload_all', { method: 'POST' }))
+            }
+            return send(200, await api(config, `/api/v1/models/${encodeURIComponent(model)}/stop`, { method: 'POST' }))
+          }
+          if (route === '/wifi') {
+            const action = String(body.action ?? 'status')
+            if (!['status', 'on', 'off', 'disconnect'].includes(action)) {
+              return send(400, { error: 'unsupported action' })
+            }
+            const output = action === 'status'
+              ? await vhost(config, 'wifi.api.tiiny', '/api/v1/sys/wifi/connection_status')
+              : await runTiiny(['wifi', action, '-y'])
+            return send(200, { output })
+          }
+          if (route === '/login') {
+            return send(200, await login(config, body))
+          }
+          if (route === '/unlock') {
+            return send(200, await unlock(config, body))
+          }
+          if (route === '/provider/key') {
+            return send(200, await syncProviderCredential(ctx, config))
+          }
+          if (route === '/job/kill') {
+            const entry = findTiinyJob(body.id)
+            if (!entry) return send(404, { error: 'job not found' })
+            // Stop the harness job too: its registry holds the cancel hook and
+            // the Jobs list must show it as stopped.
+            const registry = ctx.get('jobs')
+            let registryStopped = false
+            try {
+              registryStopped = registry ? registry.kill(entry.id) === 'requested' : false
+            } catch { /* a stale registry id is not fatal */ }
+            entry.cancel()
+            return send(200, { ok: true, registryStopped })
+          }
+          if (route === '/speak') {
+            // Settings → Tiiny voice studio: speak (and optionally save) a
+            // described voice synchronously. There is no agent session here, so
+            // the audio lands in a host folder served by /files.
+            const text = String(body.text ?? '').trim()
+            if (!text) return send(400, { error: 'text is required' })
+            const request = resolveVoiceRequest(body, config.voicesDir ?? null)
+            if (!request) return send(400, { error: 'Describe the voice (describe) or name a saved voice (voice).' })
+            const result = await runSpeechTool(ctx, { agent: null }, config, {
+              request: { ...request, text },
+              args: { ...body, background: false },
+              kind: 'speech',
+              label: `Voice: ${text.slice(0, 60)}`,
+              hostDir: join(voiceDirFor(config.voicesDir ?? null), 'renders'),
+            })
+            return send(200, result)
+          }
+          if (route === '/ensure') {
+            const model = String(body.model ?? '').trim()
+            if (!model) return send(400, { error: 'model is required' })
+            const unload = Array.isArray(body.unload)
+              ? body.unload.map((id) => String(id ?? '').trim()).filter(Boolean)
+              : []
+            return send(200, await ensureModelLoaded(config, model, unload))
+          }
+          return send(404, { error: 'not_found' })
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error) })
+        }
+      },
+    }))
+  })
+}
