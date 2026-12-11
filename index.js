@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { randomUUID } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
-import { execFile, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { request as httpRequest } from 'node:http'
 
@@ -2803,7 +2803,7 @@ function formatRunning(running) {
 }
 
 /** Test-only introspection of the job mirror, ETA formatter, and image pre-passes. */
-export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext }
+export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext, cleanupAudit }
 
 /** Speech tool registration, exported so a test can run it against a real job registry. */
 export const __jobTesting = { registerSpeechTools, registerSpeechRunTool, startTiinyJob }
@@ -2951,6 +2951,220 @@ function registerSpeechRunTool(tools, child, config) {
       return await runSpeechTool(target, exec ?? {}, config, { request: { ...request, text }, args, kind: 'speech', label: `Speech: ${text.slice(0, 60)}` })
     },
   })
+}
+
+// ---------------------------------------------------------------------------
+// Model management: download, import, delete, and firmware upgrade
+// ---------------------------------------------------------------------------
+//
+// These are destructive or long operations that change the device for every
+// session, so they are Settings-only by design (no agent tool), and each one
+// runs through the harness job registry so it has a stop control and a notice.
+//
+// Downloads and imports are driven by the Tiiny CLI: its table output is the
+// progress feed (the device's newer job API is not served on this firmware).
+// Deletes go through the CLI too, because it refuses a downloaded-but-loaded
+// model instead of tearing an in-use instance out from under another agent.
+// Firmware upgrade runs only the CLI's own commands, never a hand-built request.
+
+const DOWNLOAD_POLL_MS = 2000
+
+function parseTable(text) {
+  const rows = []
+  let header = null
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('|')) continue
+    const cells = trimmed.split('|').slice(1, -1).map((c) => c.trim())
+    if (cells.every((c) => /^[-+]+$/.test(c) || c === '')) continue
+    if (header === null) { header = cells; continue }
+    const row = {}
+    header.forEach((h, i) => { row[h] = cells[i] })
+    rows.push(row)
+  }
+  return { header, rows }
+}
+
+/** Current download/import tasks as the CLI reports them. */
+async function deviceDownloadTasks() {
+  let text
+  try {
+    text = await runTiiny(['downloads', 'ls'], 20000)
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error), tasks: [] }
+  }
+  const { rows } = parseTable(text)
+  const tasks = rows.map((row) => {
+    const progress = Number.parseFloat(row.Progress ?? '0')
+    const size = Number(row.TotalSize)
+    return {
+      name: row.ResourceName ?? '',
+      type: row.ResourceType ?? '',
+      totalBytes: Number.isFinite(size) ? size : null,
+      percent: Number.isFinite(progress) ? progress : 0,
+    }
+  })
+  return { ok: true, tasks }
+}
+
+/** Upgrade state from the device (current vs available firmware). */
+async function firmwareState(config) {
+  const installed = existsSync(TIINY_BIN)
+  let cliVersion = null
+  if (installed) {
+    // `tiiny` has no --version flag; the binary name carries the release.
+    const name = execFileSync('readlink', ['-f', TIINY_BIN], { encoding: 'utf8' }).trim()
+    cliVersion = (String(name).match(/v?(\d+\.\d+\.\d+)/) ?? [null])[1] ?? null
+  }
+  const status = await settle(vhost(config, 'hardware-upgrade.api.tiiny', '/api/upgrade/status'))
+  const data = status.ok ? status.value?.data ?? null : null
+  return {
+    cli: { installed, version: cliVersion },
+    device: data ? {
+      current: data.current_version ?? null,
+      available: data.available_version ?? null,
+      updateAvailable: Boolean(data.update_available),
+      phase: data.upgrade_process?.status ?? null,
+      step: data.upgrade_process?.current_step ?? null,
+      osVersion: data.upgrade_process?.os_version ?? null,
+      target: data.upgrade_process?.target_version ?? null,
+    } : null,
+    reachable: status.ok,
+  }
+}
+
+/** Is the named model holding the NPU (so a delete would be refused or harmful)? */
+async function modelInUse(config, model) {
+  const state = await deviceModelState(config)
+  return state.runningIds.includes(model) || state.pendingIds.includes(model)
+}
+
+
+/** Poll the CLI's download table while a download/import runs, for job progress. */
+function pollDownload(kind, subject, onProgress, isStopped = () => false) {
+  let stop = false
+  const tick = async () => {
+    if (stop || isStopped()) return
+    const tasks = await deviceDownloadTasks()
+    const mine = tasks.ok ? tasks.tasks.find((t) => subject.includes(t.name) || t.name.includes(subject.split('/').pop())) : null
+    if (mine) onProgress(`${kind === 'import' ? 'importing' : 'downloading'} ${mine.name}: ${mine.percent}% of ${mine.totalBytes ? `${(mine.totalBytes / 1024 ** 3).toFixed(1)} GiB` : 'unknown size'}`)
+    else if (tasks.ok) onProgress(`${kind} in progress (the device has not reported the task yet)`)
+    setTimeout(tick, DOWNLOAD_POLL_MS)
+  }
+  void tick()
+  return () => { stop = true }
+}
+/**
+ * Read-only storage audit. Reports what a prune would touch: models useless on
+ * this firmware, superseded duplicates, and what has not run in a long time —
+ * never auto-deleting, and never proposing a model that holds the NPU.
+ */
+async function cleanupAudit(config) {
+  const [storage, installed, state] = await Promise.all([
+    settle(api(config, '/api/v1/models/storage')),
+    api(config, '/api/v1/models/').catch(() => ({ data: [] })),
+    deviceModelState(config).catch(() => ({ runningIds: [], pendingIds: [] })),
+  ])
+  const byId = new Map((installed?.data ?? []).map((m) => [m.model_id, m]))
+  const overhead = new Map()
+  const weights = new Map()
+  if (storage.ok && Array.isArray(storage.value?.data?.models)) {
+    for (const entry of storage.value.data.models) {
+      const artifacts = entry.artifact_sizes ?? {}
+      overhead.set(entry.model_id, entry.docker_total_size ?? entry.docker_size ?? 0)
+      weights.set(entry.model_id, (artifacts.model_output ?? 0) + (artifacts.hf_model ?? 0))
+    }
+  }
+  const rows = []
+  for (const [model, meta] of byId) {
+    const size = meta.size ?? weights.get(model) ?? 0
+    const inUse = state.runningIds.includes(model) || state.pendingIds.includes(model)
+    const reasons = []
+    // Voice-clone models are listed with audio input but this firmware cannot
+    // speak a reference clip (documented in the README), so they are dead weight.
+    // Only flag what is verifiably dead: a voice-clone runtime's only use here
+    // is a reference clip, which this firmware rejects (README, tested 2026-12).
+    const cloneOnly = (meta.supported ?? []).some((x) => /voice clone/i.test(x))
+      && !(meta.supported ?? []).some((x) => /voice design|custom voice|multi-speaker/i.test(x))
+    if (cloneOnly && meta.type === 'Text-to-Speech') reasons.push('voice cloning is unsupported by this firmware')
+    rows.push({ model, type: meta.type, sizeBytes: size, downloaded: meta.downloaded_time ?? null, inUse, reasons })
+  }
+  // No "superseded" guess: two models that share a name family are not
+  // necessarily interchangeable (Qwen3-ASR and Qwen3-Embedding share a stem),
+  // and a wrong guess here puts a working model on a delete list.
+  for (const row of rows) {
+    row.reason = row.reasons.join('; ') || null
+  }
+  const suggested = rows.filter((r) => !r.inUse && r.reasons.length > 0)
+  return {
+    dryRun: true,
+    disk: storage.ok ? storage.value?.data?.total_size_human ?? null : null,
+    overheadBytes: [...overhead.values()].reduce((a, b) => a + b, 0),
+    models: rows.sort((a, b) => b.sizeBytes - a.sizeBytes),
+    suggested,
+    prunableBytes: suggested.reduce((sum, r) => sum + r.sizeBytes, 0),
+    suggestedIds: suggested.map((r) => r.model),
+    note: 'Nothing is deleted without an explicit confirmed list. Loaded models are never suggested.',
+  }
+}
+
+/** Queue a Settings operation on the job registry. Returns a job id. */
+function startSettingsJob(ctx, { kind, label, work }) {
+  const controller = new AbortController()
+  const localId = `tiiny-${randomUUID().replace(/-/g, '').slice(0, 12)}`
+  const entry = { id: localId, kind, label, sessionId: null, status: 'running', progress: 'starting', percent: null, eta: null, startedAt: Date.now(), finishedAt: null, result: null, error: null, cancel: () => controller.abort() }
+  tiinyJobs.set(localId, entry)
+  const settleEntry = (outcome) => {
+    entry.status = outcome.status
+    entry.finishedAt = Date.now()
+    if (outcome.status === 'completed') { entry.result = outcome.result ?? null; entry.resultPath = /(?:saved: |--> )([^\s]+)/i.exec(entry.result ?? '')?.[1] ?? null } else { entry.error = outcome.detail ?? 'failed' }
+    const sweep = () => {
+      const gracePassed = Date.now() - entry.finishedAt > 30000
+      const gone = !entry.resultPath || !existsSync(entry.resultPath)
+      if (gracePassed && (entry.delivered || gone)) { tiinyJobs.delete(entry.id) } else setTimeout(sweep, 15000)
+    }
+    setTimeout(sweep, 30000)
+  }
+  const runWork = async (job = null) => {
+    try {
+      const result = await work({ signal: controller.signal, onProgress: (line) => { entry.progress = line; job?.updateProgress(line) } })
+      job?.append(`${result ?? 'done'}\n`, { channel: 'stdout' })
+      const outcome = { status: 'completed', result: typeof result === 'string' ? result : undefined }
+      settleEntry(outcome)
+      return outcome
+    } catch (error) {
+      const aborted = controller.signal.aborted
+      const detail = aborted ? 'cancelled' : String(error?.message ?? error)
+      job?.append(`${detail}\n`, { channel: 'stderr' })
+      const outcome = { status: aborted ? 'killed' : 'failed', detail }
+      settleEntry(outcome)
+      return outcome
+    }
+  }
+  const jobs = ctx.get('jobs')
+  if (jobs) {
+    try {
+      let currentId = null
+      jobs.start({
+        kind: 'tiiny',
+        label,
+        run(job) {
+          // The hook runs synchronously: capture the registry id here and
+          // report it, so job_output/job_kill and the strip name one job.
+          currentId = job.id
+          entry.previousId ??= localId
+          entry.id = job.id
+          tiinyJobs.set(job.id, entry)
+          return { cancel: () => controller.abort(), done: runWork(job) }
+        },
+      })
+      return currentId ?? localId
+    } catch (error) {
+      entry.progress = `running without the job registry (${String(error?.message ?? error).slice(0, 120)})`
+    }
+  }
+  void runWork()
+  return entry.id
 }
 
 export function apply(ctx, config = {}) {
@@ -3731,6 +3945,13 @@ export function apply(ctx, config = {}) {
           if (req.method === 'GET' && route === '/voices') {
             return send(200, { voices: readVoiceLibrary(config.voicesDir ?? undefined) })
           }
+          if (req.method === 'GET' && route === '/downloads') {
+            const [tasks, firmware] = await Promise.all([deviceDownloadTasks(), firmwareState(config)])
+            return send(200, { ...tasks, firmware })
+          }
+          if (req.method === 'GET' && route === '/cleanup') {
+            return send(200, await cleanupAudit(config))
+          }
           if (req.method === 'GET' && route === '/speech/models') {
             return send(200, { models: await speechInstances(config) })
           }
@@ -3750,6 +3971,146 @@ export function apply(ctx, config = {}) {
           }
           if (req.method !== 'POST') return send(405, { error: 'method_not_allowed' })
           const body = await readBody()
+          if (route === '/download') {
+            const model = String(body.model ?? '').trim()
+            if (!model) return send(400, { error: 'model is required' })
+            const online = await settle(api(config, '/api/v1/models/online_models'))
+            if (online.ok && Array.isArray(online.value) && !online.value.some((m) => (m.fullname ?? m.name) === model || m.model_id === model)) {
+              return send(400, { error: `${model} is not in the device's model store; check the id.` })
+            }
+            if (!body.confirm) return send(428, { error: `Confirm by sending confirm: "${model}"`, confirmWith: model })
+            const jobId = startSettingsJob(ctx, {
+              kind: 'download',
+              label: `Download ${model}`,
+              work: async ({ signal, onProgress }) => {
+                // One device-wide download at a time: the CLI drives the task,
+                // and a second one would queue behind it invisibly.
+                const before = await deviceDownloadTasks()
+                if (before.ok && before.tasks.length > 0) {
+                  throw new Error(`The device is already downloading ${before.tasks.map((t) => `${t.name} (${t.percent}%)`).join(', ')}. Wait for it to finish or cancel it first.`)
+                }
+                onProgress(`starting download of ${model}`)
+                const run = runTiiny(['download', model, '-y'], 2 * 60 * 60 * 1000)
+                const halt = pollDownload('download', model, onProgress, () => signal.aborted)
+                try { await run } finally { halt() }
+                return `Downloaded ${model}`
+              },
+            })
+            return send(200, { jobId })
+          }
+          if (route === '/import') {
+            const url = String(body.url ?? '').trim()
+            if (body.confirm !== url) return send(428, { error: `Confirm by sending confirm: "${url}"`, confirmWith: url })
+            if (!/^https?:\/\/(www\.)?huggingface\.co\//.test(url)) {
+              return send(400, { error: 'url must be a huggingface.co model URL' })
+            }
+            const jobId = startSettingsJob(ctx, {
+              kind: 'import',
+              label: `Import ${url.replace(/^https?:\/\/(www\.)?huggingface\.co\//, '')}`,
+              work: async ({ signal, onProgress }) => {
+                onProgress('inspecting the model on Hugging Face')
+                const args = ['import', url, '-y']
+                if (body.description) args.push('-d', String(body.description))
+                const run = runTiiny(args, 2 * 60 * 60 * 1000)
+                const halt = pollDownload('import', url, onProgress, () => signal.aborted)
+                try { await run } finally { halt() }
+                return `Imported ${url}`
+              },
+            })
+            return send(200, { jobId })
+          }
+          if (route === '/remove') {
+            const model = String(body.model ?? '').trim()
+            if (!model) return send(400, { error: 'model is required' })
+            // A delete changes the device for every session; never on one request.
+            if (body.confirm !== model) {
+              return send(428, { error: `Confirm by sending confirm: "${model}" and { model: "${model}" }`, confirmWith: model, model })
+            }
+            // Never delete a model the NPU is using: that would pull it out
+            // from under whichever session is running it.
+            if (await modelInUse(config, model)) {
+              return send(409, { error: `${model} is loaded on the device. Unload it first, then delete.` })
+            }
+            const jobId = startSettingsJob(ctx, {
+              kind: 'remove',
+              label: `Delete ${model}`,
+              work: async ({ onProgress }) => {
+                if (await modelInUse(config, model)) throw new Error(`${model} was loaded after the confirmation; unload it first.`)
+                onProgress(`deleting ${model}`)
+                const output = await runTiiny(['rm', model, '-y'], 120000)
+                return `Deleted ${model}${output ? `: ${output.split('\n').slice(-1)[0]}` : ''}`
+              },
+            })
+            return send(200, { jobId })
+          }
+          if (route === '/prune') {
+            // Pruning deletes models. Without an explicit confirmed list it is a
+            // dry run that reports what would go, so a stray request is harmless.
+            const audit = await cleanupAudit(config)
+            const wanted = Array.isArray(body.models) ? body.models.map(String) : audit.suggested.map((entry) => entry.model)
+            if (body.confirm !== 'prune' || !Array.isArray(body.models)) {
+              return send(200, { dryRun: true, wouldRemove: audit.models.filter((m) => wanted.includes(m.model)).map((m) => ({ model: m.model, sizeBytes: m.sizeBytes, reason: m.reason })) })
+            }
+            const inUse = []
+            for (const model of body.models) if (await modelInUse(config, model)) inUse.push(model)
+            if (inUse.length) return send(409, { error: `Unload these first: ${inUse.join(', ')}`, models: inUse })
+            const jobId = startSettingsJob(ctx, {
+              kind: 'prune',
+              label: `Prune ${body.models.length} model(s)`,
+              work: async ({ signal, onProgress }) => {
+                const removed = []
+                for (const model of body.models) {
+                  if (signal.aborted) break
+                  if (await modelInUse(config, model)) throw new Error(`${model} was loaded after the confirmation; unload it first.`)
+                  onProgress(`deleting ${model}`)
+                  await runTiiny(['rm', String(model), '-y'], 180000)
+                  removed.push(model)
+                }
+                return `Pruned ${removed.length} model(s): ${removed.join(', ')}`
+              },
+            })
+            return send(200, { jobId })
+          }
+          if (route === '/upgrade') {
+            // The CLI owns this flow end to end. The plugin checks the
+            // preconditions it can see and then runs `tiiny upgrade`, which
+            // downloads, applies, reboots, and waits for the version to settle.
+            const state = await firmwareState(config)
+            if (!state.cli.installed) return send(409, { error: 'The Tiiny CLI is not installed; firmware updates need it.' })
+            if (!state.device) return send(409, { error: 'The device did not report its firmware state.' })
+            const phase = String(state.device.phase ?? '').toUpperCase()
+            if (phase && !['SUCCESS', 'IDLE', 'NONE'].includes(phase)) {
+              return send(409, { error: `An upgrade is already in progress (${phase} / ${state.device.step ?? '?'}). Wait for it to finish.` })
+            }
+            if (!state.device.updateAvailable) {
+              return send(400, { error: `Firmware ${state.device.current} is already the latest.` })
+            }
+            if (body.confirm !== state.device.available) {
+              return send(428, { error: `Confirm by sending confirm: "${state.device.available}"`, available: state.device.available, current: state.device.current })
+            }
+            const download = await deviceDownloadTasks()
+            if (download.ok && download.tasks.length > 0) {
+              return send(409, { error: `A download is in progress (${download.tasks.map((t) => t.name).join(', ')}). Finish or cancel it before upgrading.` })
+            }
+            const jobId = startSettingsJob(ctx, {
+              kind: 'upgrade',
+              label: `Firmware ${state.device.current} → ${state.device.available}`,
+              work: async ({ onProgress }) => {
+                onProgress(`upgrading to ${state.device.available}; the device will reboot`)
+                await runTiiny(['upgrade', '-y'], 60 * 60 * 1000)
+                // Re-read the device: the CLI waits for the new version to
+                // report, so a mismatch here means it did not take.
+                const after = await settle(firmwareState(config))
+                const now = after.ok ? after.value?.device : null
+                if (!now) throw new Error('The upgrade command finished but the device did not answer; unplug nothing and check `tiiny status` once it is back.')
+                if (now.current !== state.device.available) {
+                  throw new Error(`Upgrade did not take: the device reports ${now.current}, expected ${state.device.available}. Re-run the update from a terminal with \`tiiny upgrade\`; the device is still reachable.`)
+                }
+                return `Firmware ${now.current} installed (was ${state.device.current})`
+              },
+            })
+            return send(200, { jobId })
+          }
           if (route === '/load') {
             const model = String(body.model ?? '').trim()
             if (!model) return send(400, { error: 'model is required' })

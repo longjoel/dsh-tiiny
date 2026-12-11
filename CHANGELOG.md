@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.3] - 2026-12-11
+
+### Added
+
+- **Storage and maintenance** card in Settings → Tiiny: disk use, the installed
+  list with sizes and load state, active downloads/imports, firmware status,
+  model deletion, pruning of flagged models, and Hugging Face import — all
+  two-step and all run as harness jobs.
+- `GET /tiiny/api/cleanup` storage audit, `POST /prune` (dry run unless a model
+  list is confirmed), `POST /download`, `POST /import`, `POST /remove`, and
+  route-level confirmation guards on every destructive action.
+
+### Design
+
+- Only verifiable findings are flagged for cleanup; there is no "looks
+  superseded" guess.
+- Loaded models cannot be deleted, and a model that becomes loaded after a
+  confirmation is refused at run time.
+
 ## [0.13.2] - 2026-12-11
 
 ### Added

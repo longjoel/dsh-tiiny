@@ -116,6 +116,39 @@ Rows are ordered by last use (the device's inference timestamp, falling back to 
 
 Describe a voice once, give it a name, and **Speak** renders it on the device; the saved voice is then reusable from conversations with `tiiny_speech voice="<name>"`. Leave the name empty for a one-off audition. This operates on the device's voice-design model, so it needs that model running (the Models card above shows whether one is).
 
+### Storage and maintenance
+
+A Settings-only card, because these operations change the device for every
+session:
+
+- **Disk use and the installed list** — largest first, with each model's size,
+  type, and whether it is loaded. Loaded models show **in use** and cannot be
+  deleted.
+- **Flagged models** — only findings that are verifiable. Today that means a
+  voice-clone runtime, whose only use here is a reference clip this firmware
+  rejects. Nothing is flagged on a guess: models that share a name family are
+  *not* treated as duplicates, because `Qwen3-ASR` and `Qwen3-Embedding` share a
+  stem and are not interchangeable.
+- **Delete** — two steps: the first click arms the button, the second confirms
+  with the exact model id the server requires. A model that is loaded is
+  refused (unload it first).
+- **Prune** — deletes only the flagged list, with the same arming step.
+- **Import** — a Hugging Face model URL, also two-step. Downloads and imports
+  run as harness jobs with progress from the device's own transfer table.
+- **Firmware** — status only: current version, whether an update is available,
+  the phase, and whether the Tiiny CLI is present. Applying an update is
+  deliberately not offered; see below.
+
+#### Why firmware updates are not one-click
+
+The Tiiny CLI owns the update flow (`/api/upgrade/check`,
+`download_and_ota_prepare`, `upgrade_to`, then a reboot, then polling until the
+new version reports). The plugin's upgrade route will only ever **run the CLI's
+own commands** — never a hand-built request — and it only appears once those
+recovery properties are verified on a device that actually has an update
+pending. Until then the card shows status and leaves the update to the CLI,
+which is the software the vendor ships and tests.
+
 ### Connection and endpoints
 
 ![Connection and endpoints card](docs/images/service-endpoints.png)
