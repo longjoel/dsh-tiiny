@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-11
+
+### Added
+
+- **Firmware drift check.** `test/drift-baseline.json` records the behaviour this
+  plugin was verified against (0.1.62), and `npm run drift` re-checks every claim
+  against a connected device, printing `ok` / `DRIFT` per claim plus the device's
+  current version. Checks that would need to evict a loaded model are reported as
+  skipped rather than run, so the check never disturbs a working device.
+- `npm run drift:offline` asserts the plugin's own request shapes (hub catalogue
+  id vs instance runtime id, image endpoint, 3D staged tasks) with no device
+  attached, and runs in CI (`.github/workflows/ci.yml`).
+
 ## [0.16.1] - 2026-12-11
 
 ### Documentation

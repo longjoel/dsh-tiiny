@@ -1,0 +1,54 @@
+{
+  "firmware": "0.1.62",
+  "firmwareVersion": "v1.1.3.9-20261123.181725",
+  "verifiedOn": "2026-12-11",
+  "note": "What this plugin was verified against. `npm run drift` re-checks each entry against a live device; a mismatch means the firmware changed behaviour, not that this plugin is guaranteed broken. Each claim links the layer it belongs to in docs/API.md.",
+  "claims": [
+    {
+      "id": "management-unreachable",
+      "layer": "management",
+      "description": "Management API answers and lists running instances",
+      "expect": "ok"
+    },
+    {
+      "id": "hub-lists-running",
+      "layer": "hub",
+      "description": "Hub /v1/models lists each running model with capabilities",
+      "expect": "ok"
+    },
+    {
+      "id": "hub-model-required",
+      "layer": "hub",
+      "description": "A hub request without `model` is rejected, not defaulted",
+      "expect": "error",
+      "detail": "model field"
+    },
+    {
+      "id": "hub-unloaded-404",
+      "layer": "hub",
+      "description": "The hub only serves loaded models: an unloaded id answers 404 not loaded",
+      "expect": "error",
+      "detail": "not loaded"
+    },
+    {
+      "id": "hub-image-broken",
+      "layer": "hub",
+      "description": "Image generation through the hub fails with 500 internal_error on 0.1.62, which is why the plugin uses the instance port",
+      "expect": "error",
+      "detail": "Request failed"
+    },
+    {
+      "id": "clone-unsupported",
+      "layer": "instance",
+      "description": "A reference clip in `voice` is rejected; voice cloning is absent on this firmware",
+      "expect": "error",
+      "detail": "Unsupported speaker"
+    },
+    {
+      "id": "instance-port-format",
+      "layer": "instance",
+      "description": "Instance ports bind (TCP accepts) even where HTTP does not answer",
+      "expect": "either"
+    }
+  ]
+}

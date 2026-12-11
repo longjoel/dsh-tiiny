@@ -9,6 +9,14 @@ marketing or the schema suggests.
 Everything here was tested against a Tiiny Pocket running service version
 **0.1.62** (firmware `v1.1.3.9-20261123.181725`). Dates are when it was checked.
 
+**Firmware moves.** The claims in this document are executable:
+`test/drift-baseline.json` holds each one, and `npm run drift` re-checks them
+against a connected device, printing `ok` or `DRIFT` per claim together with the
+device's current version. Run it after any firmware update; anything marked
+`DRIFT`, or a `NOTE` on an otherwise-fine row, is what changed. `npm run
+drift:offline` checks the plugin's own request shapes without a device and runs
+in CI.
+
 ---
 
 ## The three layers

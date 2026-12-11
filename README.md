@@ -551,6 +551,10 @@ and reference preparation. The vector/motion tools additionally need `potrace`,
 ## Contributing
 
 - Node 20+; no build step. `npm run lint` syntax-checks both bundles.
+- **After a firmware update**, run `npm run drift`. It re-checks the behaviour
+  recorded in `test/drift-baseline.json` against the device and prints which
+  claims changed; update `docs/API.md` and the baseline to match. CI runs the
+  device-free subset (`npm run drift:offline`).
 - UI changes: `npm i --no-save react@18.3.1 react-dom@18.3.1` then
   `node test/render-client.mjs ModelGrid --data live --shot out.png` renders a
   component with real React and, when a headless Chromium is present, writes a

@@ -1,0 +1,23 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-shape-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Syntax check both bundles
+        run: npm run lint
+      # No device in CI, so this asserts the request shapes the plugin sends
+      # (hub vs instance model ids, image endpoint, 3D staged tasks) rather than
+      # live firmware behaviour. The live check is `npm run drift` on a machine
+      # with a Tiiny attached.
+      - name: Request-shape drift check (offline)
+        run: npm run drift:offline
