@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-11
+
+### Added
+
+- **`tiiny_text_to_3d`** — prompt → textured GLB. This device has no
+  text-to-3D model, so the prompt is rendered by an image model and that image
+  runs the mesh stages; the intermediate image is kept beside the `.glb`.
+  Verified end to end: 21 MB painted GLB with PBR maps.
+- **`tiiny_text_to_video`** — prompt (plus an optional start frame) → `.mp4`
+  through the hub's `/v1/videos` job API. **UNVERIFIED**: the model needs about
+  half the NPU, so no completed generation has been observed; failures report
+  what the service actually returned.
+- **`tiiny_music`** — music or a song on a running music model. **UNVERIFIED**:
+  the device exposes no music route on the hub and the instance port refused
+  connections where this was written, so the tool tries the plausible endpoints,
+  uses the first that answers, and reports which one it was.
+
+### Changed
+
+- 3D talks to the hub (`POST /v1/3d/tasks`, `GET /v1/3d/tasks/<id>`,
+  artifacts under `result.output.artifacts[]`) instead of an instance port, which
+  can refuse connections entirely. Stage progress now comes from the device's own
+  messages (`Shape diffusion step 43/50`, `Volume decoding step 244/887`).
+
+### Discovered (in `docs/API.md`)
+
+- The per-stage contract: `background`/`shape`/`texture` take an image,
+  `simplify`/`render` a mesh, `export` artifact references; **params are per
+  stage** and one task runs at a time (`SERVER_BUSY` otherwise).
+- The hub has `/v1/videos` and `/v1/3d/tasks`; it has no music route, and no
+  route for text-to-3D because no such model exists.
+
 ## [0.19.0] - 2026-12-11
 
 ### Breaking

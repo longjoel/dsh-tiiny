@@ -1002,6 +1002,85 @@ async function hunyuanInstance(config, signal) {
   return { model: meta.model_id, port: instance.port, evicted: loaded.evicted ?? [] }
 }
 
+// The same staged 3D API is also served through the management port's hub
+// (`POST /v1/3d/tasks`), with the device token instead of an instance port.
+// On this firmware the hub is the reachable path: instance ports can refuse
+// connections entirely. Stage params and inputs are validated per stage, and the
+// device's own error lists the allowed set:
+//   background  in image    params return_mask
+//   shape       in image    params auto_smooth_angle, guidance_scale, mc_level,
+//                                  merge_vertices, runtime_profile, shade_type, step
+//   texture     in image    params export, export_options, guidance_scale, paint_step
+//   simplify    in mesh
+//   render      in mesh
+//   export      in material_artifact, mesh_glb, projection_bundle, projection_image
+const HUB_3D = { host: 'openai.api.tiiny' }
+
+function hub3DCall(config, path, options = {}) {
+  return call(config, `/v1/3d${path}`, { ...HUB_3D, timeoutMs: options.timeoutMs ?? 60000, ...options })
+}
+
+/** Submit one stage through the hub and wait for it; mirrors hunyuanStage. */
+async function hub3DStage(config, { stage, files = [], refs = {}, params: stageParams = {}, signal, onProgress, index = 1, total = 1 }) {
+  const form = multipartForm({
+    stage,
+    params: JSON.stringify(stageParams),
+    input_refs: JSON.stringify(refs),
+  }, files)
+  onProgress?.({ line: `${stage} queued · stage ${index}/${total}`, stage, index, total, percent: 0, eta: null })
+  let submitted
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      submitted = await hub3DCall(config, '/tasks', {
+        method: 'POST',
+        body: form.body,
+        headers: { 'Content-Type': form.contentType },
+        signal,
+      })
+      break
+    } catch (error) {
+      // The 3D service runs one task at a time.
+      const busy = /SERVER_BUSY|service is busy|one request may execute|429/i.test(String(error?.message ?? error))
+      if (!busy || attempt >= 120 || signal?.aborted) throw error
+      onProgress?.({ line: `${stage}: waiting for the 3D service · stage ${index}/${total}`, stage, index, total, percent: 0, eta: null })
+      await sleep(5000)
+    }
+  }
+  const taskId = submitted?.data?.task_id
+  if (!taskId) throw new Error(`3D ${stage} submit returned no task id: ${JSON.stringify(submitted).slice(0, 200)}`)
+  return await pollHub3DTask(config, taskId, { stage, index, total, onProgress, signal })
+}
+
+/** Poll one hub 3D task until it completes, reporting its own progress lines. */
+async function pollHub3DTask(config, taskId, { stage, index, total, onProgress, signal, timeoutMs = HUNYUAN_STAGE_TIMEOUT_MS }) {
+  const started = Date.now()
+  let lastLine = null
+  for (;;) {
+    if (signal?.aborted) throw new Error('aborted')
+    if (Date.now() - started > timeoutMs) throw new Error(`3D ${stage} timed out after ${Math.round(timeoutMs / 60000)} minutes.`)
+    const body = await hub3DCall(config, `/tasks/${taskId}`, { signal, timeoutMs: 20000 })
+    const data = body?.data ?? body
+    if (!data) throw new Error(`3D ${stage} returned no state for task ${taskId}.`)
+    const percent = typeof data.progress === 'number' ? Math.round(data.progress) : 0
+    const step = String(data.message ?? '')
+    const line = step ? `${stage} ${percent}% · ${step}` : `${stage} ${percent}%`
+    if (line !== lastLine) {
+      lastLine = line
+      onProgress?.({ line, stage, index, total, percent, eta: null })
+    }
+    // The hub nests artifacts under result.output.artifacts (the instance API
+    // returns them flat); accept both so neither transport is a guess.
+    if (data.status === 'completed') {
+      const artifacts = data.result?.output?.artifacts ?? data.result?.artifacts ?? data.artifacts ?? []
+      return { taskId, artifacts }
+    }
+    if (data.status === 'failed' || data.error) {
+      throw new Error(`3D ${stage} failed: ${data.error ?? data.message ?? 'unknown error'}`)
+    }
+    await sleep(3000)
+  }
+}
+
 function hunyuanCall(config, port, path, options = {}) {
   return call(config, path, { ...options, port, auth: false, timeoutMs: options.timeoutMs ?? 60000 })
 }
@@ -1248,6 +1327,187 @@ async function runImageTo3D(config, { image, mediaType, name, quality, signal, o
   if (!Buffer.isBuffer(download) || download.length === 0) throw new Error('Hunyuan3D export download returned no bytes.')
   rmSync(dir, { recursive: true, force: true })
   return { bytes: download, model, filename: painted.filename ?? 'painted.glb', notes }
+}
+
+/**
+ * Text (and optionally a start image) to video through the hub's video job API:
+ * `POST /v1/videos {prompt, model?}` to queue, `GET /v1/videos/<id>` to poll.
+ *
+ * UNVERIFIED: MiniMax-H3-Turbo needs 49% of the NPU and could not be loaded
+ * alongside the models already in use when this was written, so the response
+ * shape below comes from the endpoint's own errors and OpenAI conventions, not
+ * from a completed generation. The tool reports exactly what it received if the
+ * poll or the download does not match, rather than guessing silently.
+ */
+async function runTextToVideo(config, { prompt, model = null, image = null, signal, onProgress, seconds = null }) {
+  const body = { prompt }
+  if (model) body.model = model
+  if (seconds !== null) body.duration = seconds
+  const notes = []
+  let created
+  if (image) {
+    // Extra fields are rejected by strict validators, so try with the image and
+    // fall back to a text-only request that names the image in the prompt.
+    const form = multipartForm({ prompt, ...(model ? { model } : {}) }, [{ field: 'image', name: image.name ?? 'start.png', mediaType: image.mediaType ?? 'image/png', data: image.data }])
+    try {
+      created = await call(config, '/v1/videos', { method: 'POST', host: 'openai.api.tiiny', body: form.body, headers: { 'Content-Type': form.contentType }, signal, timeoutMs: 120000 })
+    } catch (error) {
+      notes.push(`The video service rejected a start image (${String(error?.message ?? error).slice(0, 120)}); generated from text only.`)
+    }
+  }
+  if (!created) {
+    created = await call(config, '/v1/videos', { method: 'POST', host: 'openai.api.tiiny', body, signal, timeoutMs: 120000 })
+  }
+  const id = created?.id ?? created?.video_id ?? created?.data?.id
+  if (!id) throw new Error(`The video service returned no job id: ${JSON.stringify(created).slice(0, 300)}`)
+  onProgress?.({ line: `video queued (${id})`, stage: 'video', percent: 0, eta: null })
+
+  const started = Date.now()
+  for (;;) {
+    if (signal?.aborted) throw new Error('aborted')
+    if (Date.now() - started > 45 * 60 * 1000) throw new Error('Video generation timed out after 45 minutes.')
+    const state = await call(config, `/v1/videos/${id}`, { host: 'openai.api.tiiny', signal, timeoutMs: 30000 })
+    const job = state?.data ?? state
+    const status = String(job?.status ?? '').toLowerCase()
+    const percent = typeof job?.progress === 'number' ? Math.round(job.progress) : null
+    onProgress?.({ line: `video ${status || 'running'}${percent === null ? '' : ` ${percent}%`}`, stage: 'video', percent, eta: null })
+    if (status === 'failed' || job?.error) throw new Error(`Video generation failed: ${job?.error ?? job?.message ?? 'unknown error'}`)
+    if (status === 'completed' || status === 'succeeded' || job?.url || job?.video_url) {
+      const url = job?.url ?? job?.video_url ?? job?.output?.[0]?.url ?? null
+      const bytes = await fetchVideoBytes(config, id, job, signal)
+      if (!bytes) throw new Error(`Video ${id} is ${status || 'done'} but no downloadable file was found; the service reported: ${JSON.stringify(job).slice(0, 300)}`)
+      return { bytes, model: job?.model ?? model ?? 'video', filename: job?.filename ?? `video-${id}.mp4`, url, notes }
+    }
+    await sleep(5000)
+  }
+}
+
+/** Download the finished video: hub content route first, then any URL reported. */
+async function fetchVideoBytes(config, id, job, signal) {
+  const answers = []
+  for (const path of [`/v1/videos/${id}/content`, `/v1/videos/${id}/download`]) {
+    const attempt = await settle(call(config, path, { host: 'openai.api.tiiny', raw: true, signal, timeoutMs: 180000 }))
+    if (attempt.ok && Buffer.isBuffer(attempt.value) && attempt.value.length > 0) return attempt.value
+    if (!attempt.ok) answers.push(String(attempt.error).slice(0, 80))
+  }
+  const url = job?.url ?? job?.video_url ?? job?.output?.[0]?.url
+  if (typeof url === 'string' && /^https?:\/\//.test(url)) {
+    const attempt = await settle(fetch(url, { signal }).then((r) => (r.ok ? r.arrayBuffer().then((b) => Buffer.from(b)) : null)))
+    if (attempt.ok && Buffer.isBuffer(attempt.value)) return attempt.value
+  }
+  return null
+}
+
+/**
+ * Music generation on a running music model.
+ *
+ * UNVERIFIED: the device exposes no music route on the hub, the agents service
+ * reports only TTS, and the model's instance port refused connections from the
+ * machine this was written on, so the request shape below has not been observed
+ * against a completed generation. Rather than hard-code one guess, the tool
+ * tries the endpoints a music runtime plausibly serves, uses the first that
+ * answers, and reports which one worked so the next revision can target it.
+ */
+const MUSIC_ENDPOINTS = ['/v1/audio/generations', '/v1/audio/music', '/v1/music/generations', '/v1/audio/speech']
+
+async function runMusic(config, { prompt, lyrics = null, model = null, signal, onProgress, seconds = null }) {
+  const { model: chosen, port } = await musicInstance(config, model, signal)
+  const notes = []
+  const attemptBodies = [
+    { model: chosen, prompt, ...(lyrics ? { lyrics } : {}), ...(seconds ? { duration: seconds } : {}) },
+    { model: chosen, input: prompt, ...(lyrics ? { lyrics } : {}) },
+    { input: prompt, ...(lyrics ? { lyrics } : {}) },
+  ]
+  const tried = []
+  for (const path of MUSIC_ENDPOINTS) {
+    for (const body of attemptBodies) {
+      const attempt = await settle(call(config, path, { port, auth: false, method: 'POST', body, raw: true, signal, timeoutMs: 30 * 60 * 1000 }))
+      if (!attempt.ok) {
+        const message = String(attempt.error)
+        tried.push(`${path}: ${message.replace(/^.*?failed \(\d+\): /, '').slice(0, 90)}`)
+        continue
+      }
+      if (Buffer.isBuffer(attempt.value) && attempt.value.length > 0) {
+        notes.push(`Served by ${path} on the ${chosen} instance. This endpoint was not previously verified; if it works here, pin it.`)
+        const mediaType = sniffAudioMediaType(attempt.value, null)
+        return { bytes: attempt.value, model: chosen, mediaType, endpoint: path, notes }
+      }
+      // A JSON answer may carry the audio inline or a status to poll.
+      const item = openAiItem(attempt.value)
+      const b64 = item?.b64_json ?? item?.audio ?? item?.audio_data
+      if (b64) {
+        notes.push(`Served by ${path} (inline audio).`)
+        const bytes = Buffer.from(String(b64), 'base64')
+        return { bytes, model: chosen, mediaType: sniffAudioMediaType(bytes, null), endpoint: path, notes }
+      }
+      tried.push(`${path}: answered without audio (${JSON.stringify(attempt.value).slice(0, 90)})`)
+    }
+  }
+  throw new Error(`No music endpoint answered on ${chosen} (port ${port}). Tried: ${tried.join(' | ')}`)
+}
+
+/** The running music model and its port; loads one when the device is idle. */
+async function musicInstance(config, model, signal) {
+  const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+  const music = installed.filter((m) => (m.capabilities ?? []).includes('music') || m.type === 'Music Generation')
+  if (music.length === 0) throw new Error('No music model is installed. Add one from Settings → Tiiny (for example m-a-p/YuE2-3B).')
+  const state = await deviceModelState(config)
+  const wanted = model ? music.find((m) => m.model_id === model) : (music.find((m) => state.runningIds.includes(m.model_id)) ?? music[0])
+  if (!wanted) throw new Error(`${model} is not an installed music model. Installed: ${music.map((m) => m.model_id).join(', ')}.`)
+  const loaded = await ensureModelLoaded(config, wanted.model_id)
+  if (loaded.state !== 'ready') throw new Error(`Could not load ${wanted.model_id}: ${loaded.error ?? 'unknown error'}`)
+  const after = await deviceModelState(config)
+  const instance = after.instances.find((i) => i.model_id === wanted.model_id && i.status === 'running')
+  if (!instance?.port) throw new Error(`The device reports no running instance port for ${wanted.model_id}.`)
+  return { model: wanted.model_id, port: instance.port }
+}
+
+/**
+ * Turn a text prompt into a textured GLB without a source image. This device has
+ * no text-to-3D model (all four in the store are Image-to-3D), so the prompt is
+ * rendered by an image model first and the result goes through the same 3D
+ * pipeline. The intermediate image is kept and reported.
+ */
+async function runTextTo3D(config, { prompt, quality, signal, onProgress, exec, model: imageModel = null, threeDModel = null }) {
+  onProgress?.({ line: 'rendering the prompt as an image · stage 1/4', stage: 'image', index: 1, total: 4, percent: 0, eta: null })
+  const generated = await runImageOperation(config, {
+    edit: false,
+    model: imageModel,
+    signal,
+    exec,
+    makeBody: (selected) => ({ model: selected, prompt, n: 1 }),
+    onProgress: (update) => onProgress?.({ ...update, stage: 'image', index: 1, total: 4 }),
+  })
+  const notes = [...generated.notes, `Image for the mesh was rendered by ${generated.model} from the prompt.`]
+
+  // Each stage validates its own params: runtime_profile belongs to shape only,
+  // and passing it to texture is rejected outright.
+  const shapeParams = quality ? { runtime_profile: quality } : {}
+  const imageFile = { field: 'image', name: 'prompt.png', mediaType: generated.mediaType, data: generated.bytes }
+
+  const shape = await hub3DStage(config, { stage: 'shape', files: [imageFile], params: shapeParams, signal, onProgress, index: 2, total: 4 })
+  const shapeMesh = pickArtifact(shape.artifacts, 'shape')
+  if (!shapeMesh) throw new Error('Hunyuan3D shape stage produced no mesh artifact.')
+
+  const texture = await hub3DStage(config, {
+    stage: 'texture', files: [imageFile], refs: { mesh: artifactRef(shape.taskId, shapeMesh) }, params: {}, signal, onProgress, index: 3, total: 4,
+  })
+  const material = pickArtifact(texture.artifacts, 'material')
+  if (!material) throw new Error('Hunyuan3D texture stage produced no material artifact.')
+
+  const exported = await hub3DStage(config, {
+    stage: 'export',
+    refs: { material_artifact: artifactRef(texture.taskId, material), mesh_glb: artifactRef(shape.taskId, shapeMesh) },
+    params: {}, signal, onProgress, index: 4, total: 4,
+  })
+  const painted = pickArtifact(exported.artifacts, 'mesh_glb')
+  if (!painted) throw new Error('Hunyuan3D export stage produced no GLB artifact.')
+
+  const download = await hub3DCall(config, `/tasks/${exported.taskId}/artifacts/${painted.artifact_id}`, { raw: true, timeoutMs: 120000, signal })
+  if (!Buffer.isBuffer(download) || download.length === 0) throw new Error('Hunyuan3D export download returned no bytes.')
+  const glb = Buffer.isBuffer(download) ? download : Buffer.from(download?.data ?? '')
+  if (glb.length < 8) throw new Error('Hunyuan3D export download returned no bytes.')
+  return { bytes: glb, model: exported.model ?? 'hunyuan3d', image: generated, filename: painted.filename ?? 'painted.glb', notes }
 }
 
 // ---------------------------------------------------------------------------
@@ -3693,6 +3953,206 @@ export function apply(ctx, config = {}) {
           work: run,
         })
         return { status: 'running', jobId, notes: ['Saved under tiiny-3d/ unless save_path was given.'] }
+      },
+    })
+
+    child.tools.register({
+      name: 'tiiny_text_to_3d',
+      timeoutMs: 2700000,
+      description: 'Turn a text prompt into a textured 3D mesh (GLB). This device has no text-to-3D model, so the prompt is first rendered '
+        + 'by an image model and that image goes through the 3D pipeline; the intermediate image is kept and reported. '
+        + 'Takes several minutes and loads two models, so it returns a job id; collect it with tiiny_jobs <id>.',
+      parameters: params({
+        prompt: { type: 'string', description: 'What the object is; a single well-described subject on a plain background works best, e.g. "a brass desk lamp, product photo, plain white background".' },
+        quality: { type: 'string', enum: ['fast', 'balance', 'quality'], description: '3D runtime profile. Omit for the device default.' },
+        image_model: { type: 'string', description: 'Image model that renders the prompt. Omit to auto-select.' },
+        model: { type: 'string', description: '3D model id (default Tencent/Hunyuan3d-2.1).' },
+        save_path: { type: 'string', description: 'Where to save the .glb. Omit for tiiny-3d/. The rendered image is saved beside it.' },
+        background: { type: 'boolean', description: 'Default true: return a job id at once. Pass false only to block for several minutes.' },
+      }, ['prompt']),
+      output: {
+        schema: {
+          type: 'object', additionalProperties: false, required: ['status', 'notes'],
+          properties: {
+            status: { type: 'string' }, jobId: { type: 'string' }, path: { type: 'string' }, imagePath: { type: 'string' },
+            model: { type: 'string' }, bytes: { type: 'integer' }, notes: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.status === 'running'
+            ? [`<job>${value.jobId}</job>`, '<status>running</status>', '<content>Rendering the prompt and building the mesh in the background; the completion notice carries the saved path.</content>', ...(value.notes ?? []).map((n) => `<note>${n}</note>`)].join('\n')
+            : [`<path>${value.path}</path>`, '<type>3d-model</type>', `<model>${value.model}</model>`, `<content>model/gltf-binary, ${value.bytes} bytes; rendered image at ${value.imagePath}</content>`, ...(value.notes ?? []).map((n) => `<note>${n}</note>`)].join('\n'),
+        }],
+        presentationMeta: (_args, value) => (value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const prompt = String(args.prompt ?? '').trim()
+        if (!prompt) throw new Error('prompt is required.')
+        if (!exec.agent) throw new Error('The Tiiny 3D tools require an agent session.')
+        const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+        const target = args.save_path ? resolve(cwd, String(args.save_path)) : join(cwd, 'tiiny-3d', `tiiny-3d-${stamp}.glb`)
+        const imageTarget = join(dirname(target), `tiiny-3d-source-${stamp}.png`)
+
+        const work = async ({ signal, onProgress }) => {
+          const result = await runTextTo3D(config, {
+            prompt, quality: args.quality ?? (config.threeD && config.threeD.quality) ?? undefined,
+            signal, onProgress, exec, imageModel: args.image_model ?? null,
+          })
+          mkdirSync(dirname(target), { recursive: true })
+          writeFileSync(target, result.bytes)
+          writeFileSync(imageTarget, result.image.bytes)
+          await restoreChatModel(config, exec)
+          return { path: target, imagePath: imageTarget, model: result.model, bytes: result.bytes.length, notes: result.notes }
+        }
+
+        if (args.background === false) {
+          const done = await work({ signal: exec.signal })
+          return { status: 'completed', ...done, notes: [...done.notes, 'Pipeline: prompt → image → shape → texture → export.'] }
+        }
+        const jobId = startTiinyJob(child, exec, {
+          kind: '3d',
+          label: `3D from prompt: ${prompt.slice(0, 50)}`,
+          sessionId: exec.agent?.id,
+          work: async (context) => {
+            const done = await work(context)
+            return `3D model saved: ${done.path} (${done.bytes} bytes; source image ${done.imagePath})`
+          },
+        })
+        return { status: 'running', jobId, notes: ['Saves under tiiny-3d/ unless save_path was given.'] }
+      },
+    })
+
+    child.tools.register({
+      name: 'tiiny_text_to_video',
+      timeoutMs: 3000000,
+      description: 'Generate a short video from a text prompt on the Tiiny (for example MiniMax-H3-Turbo, which needs about half the NPU). '
+        + 'Queues the job, polls it, and saves the .mp4. Video models are large, so this may unload other models to make room. '
+        + 'UNVERIFIED on this firmware: the download shape has not been observed against a completed generation, so a failure reports exactly what the service returned.',
+      parameters: params({
+        prompt: { type: 'string', description: 'What happens in the shot, with camera and style cues.' },
+        model: { type: 'string', description: 'Video model id. Omit to use whatever video model is running, else the first installed.' },
+        seconds: { type: 'number', description: 'Requested clip length in seconds, when the service honours it.' },
+        image_path: { type: 'string', description: 'Optional start frame, relative to the working directory.' },
+        save_path: { type: 'string', description: 'Where to save the .mp4. Omit for tiiny-videos/.' },
+        background: { type: 'boolean', description: 'Default true: return a job id at once and collect it with tiiny_jobs.' },
+      }, ['prompt']),
+      output: {
+        schema: {
+          type: 'object', additionalProperties: false, required: ['status', 'notes'],
+          properties: {
+            status: { type: 'string' }, jobId: { type: 'string' }, path: { type: 'string' }, model: { type: 'string' },
+            bytes: { type: 'integer' }, notes: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.status === 'running'
+            ? [`<job>${value.jobId}</job>`, '<status>running</status>', '<content>Video job started; the completion notice carries the saved path.</content>', ...(value.notes ?? []).map((n) => `<note>${n}</note>`)].join('\n')
+            : [`<path>${value.path}</path>`, '<type>video</type>', `<model>${value.model}</model>`, `<content>${value.bytes} bytes</content>`, ...(value.notes ?? []).map((n) => `<note>${n}</note>`)].join('\n'),
+        }],
+        presentationMeta: (_args, value) => (value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const prompt = String(args.prompt ?? '').trim()
+        if (!prompt) throw new Error('prompt is required.')
+        if (!exec.agent) throw new Error('The Tiiny video tools require an agent session.')
+        const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+        const target = args.save_path ? resolve(cwd, String(args.save_path)) : join(cwd, 'tiiny-videos', `tiiny-video-${stamp}.mp4`)
+        let startImage = null
+        if (args.image_path) {
+          const p = resolve(cwd, String(args.image_path))
+          const data = readFileSync(p)
+          const mediaType = sniffImageMediaType(data)
+          if (!mediaType) throw new Error('image_path must be a PNG/JPEG/WebP/GIF file.')
+          startImage = { data, mediaType, name: basename(p) }
+        }
+        const work = async ({ signal, onProgress }) => {
+          const result = await runTextToVideo(config, { prompt, model: args.model ?? null, image: startImage, signal, onProgress, seconds: args.seconds ?? null })
+          mkdirSync(dirname(target), { recursive: true })
+          writeFileSync(target, result.bytes)
+          await restoreChatModel(config, exec)
+          return { path: target, model: result.model, bytes: result.bytes.length, notes: result.notes }
+        }
+        if (args.background === false) {
+          const done = await work({ signal: exec.signal })
+          return { status: 'completed', ...done }
+        }
+        const jobId = startTiinyJob(child, exec, {
+          kind: 'video',
+          label: `Video: ${prompt.slice(0, 50)}`,
+          sessionId: exec.agent?.id,
+          work: async (context) => {
+            const done = await work(context)
+            return `Video saved: ${done.path} (${done.bytes} bytes)`
+          },
+        })
+        return { status: 'running', jobId, notes: ['Saves under tiiny-videos/ unless save_path was given.'] }
+      },
+    })
+
+    child.tools.register({
+      name: 'tiiny_music',
+      timeoutMs: 1800000,
+      description: 'Generate music or a song on a running music model (for example m-a-p/YuE2-3B). '
+        + 'UNVERIFIED on this firmware: the device exposes no music route through its hub and the model instance refused connections where this was written, '
+        + 'so the tool tries the endpoints a music runtime plausibly serves and reports which one answered. If it fails, the error lists every attempt.',
+      parameters: params({
+        prompt: { type: 'string', description: 'Style and mood, e.g. "warm acoustic guitar, gentle rain, contemplative".' },
+        lyrics: { type: 'string', description: 'Optional lyrics or a vocal description, if the model takes them.' },
+        model: { type: 'string', description: 'Music model id. Omit to use a running one, else the first installed.' },
+        seconds: { type: 'number', description: 'Requested length in seconds, when the service honours it.' },
+        save_path: { type: 'string', description: 'Where to save the audio. Omit for tiiny-music/.' },
+        background: { type: 'boolean', description: 'Default true: return a job id at once and collect it with tiiny_jobs.' },
+      }, ['prompt']),
+      output: {
+        schema: {
+          type: 'object', additionalProperties: false, required: ['status', 'notes'],
+          properties: {
+            status: { type: 'string' }, jobId: { type: 'string' }, path: { type: 'string' }, model: { type: 'string' },
+            mediaType: { type: 'string' }, bytes: { type: 'integer' }, endpoint: { type: 'string' }, notes: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.status === 'running'
+            ? [`<job>${value.jobId}</job>`, '<status>running</status>', '<content>Music job started; the completion notice carries the saved path.</content>', ...(value.notes ?? []).map((n) => `<note>${n}</note>`)].join('\n')
+            : [`<path>${value.path}</path>`, '<type>audio</type>', `<model>${value.model}</model>`, `<content>${value.mediaType}, ${value.bytes} bytes, served by ${value.endpoint}</content>`, ...(value.notes ?? []).map((n) => `<note>${n}</note>`)].join('\n'),
+        }],
+        presentationMeta: (_args, value) => (value.path ? { path: value.path } : {}),
+      },
+      async execute(args, exec) {
+        const prompt = String(args.prompt ?? '').trim()
+        if (!prompt) throw new Error('prompt is required.')
+        if (!exec.agent) throw new Error('The Tiiny music tools require an agent session.')
+        const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+        const work = async ({ signal, onProgress }) => {
+          const result = await runMusic(config, { prompt, lyrics: args.lyrics ?? null, model: args.model ?? null, signal, onProgress, seconds: args.seconds ?? null })
+          const target = args.save_path
+            ? resolve(cwd, String(args.save_path))
+            : join(cwd, 'tiiny-music', `tiiny-music-${stamp}${audioExtension(result.mediaType)}`)
+          mkdirSync(dirname(target), { recursive: true })
+          writeFileSync(target, result.bytes)
+          await restoreChatModel(config, exec)
+          return { path: target, model: result.model, mediaType: result.mediaType, bytes: result.bytes.length, endpoint: result.endpoint, notes: result.notes }
+        }
+        if (args.background === false) {
+          const done = await work({ signal: exec.signal })
+          return { status: 'completed', ...done }
+        }
+        const jobId = startTiinyJob(child, exec, {
+          kind: 'music',
+          label: `Music: ${prompt.slice(0, 50)}`,
+          sessionId: exec.agent?.id,
+          work: async (context) => {
+            const done = await work(context)
+            return `Music saved: ${done.path} (${done.bytes} bytes via ${done.endpoint})`
+          },
+        })
+        return { status: 'running', jobId, notes: ['Saves under tiiny-music/ unless save_path was given.'] }
       },
     })
 

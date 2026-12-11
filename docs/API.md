@@ -83,7 +83,9 @@ lists what is running and tries to present each one as an OpenAI endpoint.
 | Speech, voice clone | `/v1/audio/speech` + a reference clip | ❌ firmware rejects reference audio (`Unsupported speaker` / `custom_voice is not supported`) |
 | Image generation | `/v1/images/generations` | ❌ `500 internal_error` even with a loaded, listed model and a valid prompt |
 | Image edit | `/v1/images/edits` | ⚠️ exists and validates input (`at least one image is required`) but generation through the hub was not completed |
-| 3D (Hunyuan3D) | — | not exposed on the hub; use the instance port (staged tasks) |
+| 3D (Hunyuan3D) | `/v1/3d/tasks` + `/v1/3d/tasks/<id>` | ✅ staged tasks through the hub; artifacts at `/v1/3d/tasks/<id>/artifacts/<aid>` under `result.output.artifacts[]` |
+| Video | `/v1/videos` + `/v1/videos/<id>` | ⚠️ endpoints exist and validate input; no completed generation observed (the model needs ~half the NPU) |
+| Music | — | ❌ no hub route, nothing on the agents service, instance port refused where tested |
 | ASR | `/v1/audio/transcriptions` | not exercised by this plugin |
 
 **Rules the hub enforces, learned the hard way:**
@@ -109,6 +111,29 @@ different:
 | Image | `Tongyi-MAI/Z-Image-Turbo` | `/v1/images/generations`; sizes are model-documented (Z-Image 512×512 native, Qwen-Image 2048×2048 recommended) |
 | 3D | `Tencent/Hunyuan3d-2.1` | **staged tasks**: `POST /v1/tasks` (multipart: `stage`, `params`, `input_refs`, file) → poll `/v1/tasks/<id>` → `GET /v1/tasks/<id>/artifacts/<aid>` |
 | ASR | `Qwen/Qwen3-ASR-1.7B` | `/v1/audio/transcriptions` (OpenAI Whisper shape) |
+
+**3D also runs through the hub, and validates its stages.** `POST /v1/3d/tasks`
+takes multipart form data (`stage`, `params` as JSON, `input_refs` as JSON, and
+the input file), answers with `{data: {task_id}}`, and `GET /v1/3d/tasks/<id>`
+reports `status`, `progress`, and a `message` with the live step
+(`Shape diffusion step 43/50`, `Volume decoding step 244/887`). Stages and their
+allowed inputs/params, learned from the device's own validation errors:
+
+| Stage | Input | Params |
+| --- | --- | --- |
+| `background` | image | `return_mask` |
+| `shape` | image | `auto_smooth_angle`, `guidance_scale`, `mc_level`, `merge_vertices`, `runtime_profile`, `shade_type`, `step` |
+| `texture` | image (+ mesh ref) | `export`, `export_options`, `guidance_scale`, `paint_step` |
+| `simplify` / `render` | mesh | — |
+| `export` | `material_artifact`, `mesh_glb`, `projection_bundle`, `projection_image` | — |
+
+Two traps: **params are per stage** (`runtime_profile` on `texture` is a 400), and
+the service runs **one task at a time** (`SERVER_BUSY` otherwise). A shape task
+takes about 15 minutes on this device, most of it volume decoding.
+
+**There is no text-to-3D model.** All four 3D models in the store take an image.
+Text-to-3D is therefore a composition: render the prompt with an image model,
+then run the mesh stages — which is what `tiiny_text_to_3d` does.
 
 **Speech must go through the hub, not the instance port.** On 0.1.62 the voice
 design instance refused connections on its own port while the same request
