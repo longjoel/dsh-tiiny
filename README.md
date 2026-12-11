@@ -29,6 +29,40 @@ The client talks to a small host route mounted at `/tiiny/api` by the same
 plugin, so the browser never receives the device credential until it explicitly
 reveals it. The route is served only on the DSH web server's loopback listener.
 
+### What each section shows
+
+| Card | What it covers | Screenshot |
+| --- | --- | --- |
+| **Access and keys** | Device unlock state, account, the device auth key (masked here), and whether the harness provider key is stored. | [access-and-keys](docs/images/access-and-keys.png) |
+| **Models** | `Running` (serving requests), `Loaded in memory` (on the NPU, not serving), and `Installed` (on disk), each most recently used first. Installed is capped at five with **Show all N installed**. | [models](docs/images/models.png) |
+| **Voice studio** | Describe a voice, name it, speak a line, and keep it. Saved voices appear as chips above the form. | [voice-studio-provider](docs/images/voice-studio-provider.png) |
+| **Model provider** | The DSH route (`tiiny`) that points at the device's OpenAI-compatible API, its current model, and the stored credential. | [voice-studio-provider](docs/images/voice-studio-provider.png) |
+| **Connection and endpoints** | Device name, ID, firmware, Wi-Fi signal, IP addresses, and the virtual service hostnames (`openai.api.tiiny`, `auth.api.tiiny`, …). | [service-endpoints](docs/images/service-endpoints.png) |
+
+### Models at a glance
+
+![Models card grouped into Running, Loaded in memory, and Installed](docs/images/models.png)
+
+A model can be *installed* without being *loaded*, and *loaded* without *serving* — this card makes that distinction visible:
+
+- **Running** — the device holds a serving instance on a port. Its green dot means it is answering requests.
+- **Loaded in memory** — NPU memory is held but nothing is serving; usually a model still loading, or one whose instance stopped.
+- **Installed** — downloaded to disk. **Load** starts it; if the NPU is too full, the settings page offers to unload running models first.
+
+Rows are ordered by last use (the device's inference timestamp, falling back to load time, then download time), so what you were just working with stays at the top.
+
+### Voice studio
+
+![Voice studio and model provider cards](docs/images/voice-studio-provider.png)
+
+Describe a voice once, give it a name, and **Speak** renders it on the device; the saved voice is then reusable from conversations with `tiiny_speech voice="<name>"`. Leave the name empty for a one-off audition. This operates on the device's voice-design model, so it needs that model running (the Models card above shows whether one is).
+
+### Connection and endpoints
+
+![Connection and endpoints card](docs/images/service-endpoints.png)
+
+The `*.api.tiiny` hostnames are virtual hosts the device resolves to its own services; the plugin uses them so requests land on the right service without guessing ports. `openai.api.tiiny` is the OpenAI-compatible API that backs the `tiiny` provider route.
+
 ## Voice: describe a voice, keep it, reuse it
 
 The Tiiny synthesizes speech on its running text-to-speech models. Each running
