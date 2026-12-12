@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.2] - 2026-12-12
+
+### Fixed
+
+- **The shield's bottom spike read as a ball, not a spike.** It was a circular
+  `cone` whose base (r=2.6) is wider than the tapered tip it sat on, so the round
+  base poked out of the point and the actual spike was barely visible. It is now
+  a **pyramid lofted along Z and rotated to continue the shield's point** — 14 cm
+  long, tapering in both axes, embedded 5 cm into the body. Assembly lint still
+  reports 0 findings and both parts remain watertight.
+
 ## [0.23.1] - 2026-12-12
 
 ### Fixed

@@ -448,7 +448,7 @@ rim and a bottom spike. Source:
 ![Fantasy sword and shield, isometric render](docs/media/fantasy-props-hero.png)
 
 ```
-- shield: V=2582 F=5176 WT=ok NM=0 B=0 g=4 vol=7252.290 size=[37.95,10.00,58.66]
+- shield: V=2556 F=5124 WT=ok NM=0 B=0 g=4 vol=7244.312 size=[37.95,9.30,65.99]
 - sword:  V=5097 F=10202 WT=ok NM=0 B=0 g=3 vol=1018.515 size=[27.15,10.84,100.50]
 ```
 

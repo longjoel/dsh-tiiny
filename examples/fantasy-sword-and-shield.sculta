@@ -28,7 +28,13 @@ shield = shield | add((torus(6.8, 0.55) | move(0.0, 0.0, 5.4) | mat("antique_gol
 # Studs sit on the flat face plate (z 5.6) so they protrude; a pattern whose first
 # element is left at the origin leaves a stray ball at the shield's back centre.
 shield = shield | add((sphere(1.0) | move(0.0, 18.0, 5.4) | add(sphere(1.0), at=[(9.5, 13.0, 5.4), (11.0, -4.0, 5.4), (0.0, -19.0, 5.4), (-11.0, -4.0, 5.4), (-9.5, 13.0, 5.4)]) | mat("antique_gold", color=_gold, metallic=1.0, roughness=0.32)))
-# The bottom spike embeds into the tip (y -27.5 spans -31..-24) instead of
-# grazing it at -31.5, which left it a detached shell.
-shield = shield | add((cone(2.6, 0.0, 7.0) | rot(180, 0, 0) | move(0.0, -27.5, 2.8) | mat("antique_gold", color=_gold, metallic=1.0, roughness=0.3)))
+# The bottom spike is a pyramid lofted along Z and rotated to continue the
+# shield's point. A circular cone left a round blob at the tip: its base is
+# wider than the tapered point, so it read as a ball rather than a spike.
+_spike = loft([
+  (0.0,  [(-1.9, -1.1), (1.9, -1.1), (1.9, 1.1), (-1.9, 1.1)]),
+  (9.0,  [(-1.1, -0.7), (1.1, -0.7), (1.1, 0.7), (-1.1, 0.7)]),
+  (14.0, [(-0.12, -0.1), (0.12, -0.1), (0.12, 0.1), (-0.12, 0.1)])
+])
+shield = shield | add(_spike | rot(90, 0, 0) | move(0.0, -24.0, 2.8) | mat("antique_gold", color=_gold, metallic=1.0, roughness=0.3))
 shield = shield | rot(90, 0, 0) | move(24.0, 4.0, 44.0)
