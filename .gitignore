@@ -21,3 +21,8 @@ node_modules/
 
 # e2e test output
 e2e-lab/
+test/*.html
+
+# Another agent works in this checkout; keep its artifacts out of the plugin.
+furniture/
+test/cad.mjs
