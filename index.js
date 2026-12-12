@@ -1365,7 +1365,9 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
   const started = Date.now()
   for (;;) {
     if (signal?.aborted) throw new Error('aborted')
-    if (Date.now() - started > 45 * 60 * 1000) throw new Error('Video generation timed out after 45 minutes.')
+    // Measured on this device: MiniMax-H3-Turbo (33B) took about 100 minutes for
+    // one short clip. A shorter ceiling kills work that is still progressing.
+    if (Date.now() - started > 3 * 60 * 60 * 1000) throw new Error('Video generation timed out after 3 hours.')
     const state = await call(config, `/v1/videos/${id}`, { host: 'openai.api.tiiny', signal, timeoutMs: 30000 })
     const job = state?.data ?? state
     const status = String(job?.status ?? '').toLowerCase()
@@ -1375,7 +1377,19 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
     if (status === 'completed' || status === 'succeeded' || job?.url || job?.video_url) {
       const url = job?.url ?? job?.video_url ?? job?.output?.[0]?.url ?? null
       const bytes = await fetchVideoBytes(config, id, job, signal)
-      if (!bytes) throw new Error(`Video ${id} is ${status || 'done'} but no downloadable file was found; the service reported: ${JSON.stringify(job).slice(0, 300)}`)
+      if (!bytes) {
+        // Measured on 0.1.62: the job reports completion with full metadata
+        // (size, seconds, frames, fps) but no URL, `/v1/videos/<id>/content`
+        // then answers video_not_found within seconds, and the listing is empty.
+        // The file appears not to be retained by the hub; say exactly that.
+        const meta = [job?.seconds && `${job.seconds}s`, job?.size, job?.frames && `${job.frames} frames`, job?.fps && `${job.fps} fps`]
+          .filter(Boolean).join(', ')
+        throw new Error(`The video rendered (${meta || 'metadata unavailable'}) but the device did not serve the file: `
+          + `/v1/videos/${id}/content answers video_not_found and /v1/videos lists nothing. `
+          + `On firmware 0.1.62 the hub reports completion without retaining a downloadable artifact. `
+          + `The finished clip may exist on the model instance (port ${'unknown'}), which is not reachable from here.`
+        )
+      }
       return { bytes, model: job?.model ?? model ?? 'video', filename: job?.filename ?? `video-${id}.mp4`, url, notes }
     }
     await sleep(5000)
@@ -4026,7 +4040,7 @@ export function apply(ctx, config = {}) {
 
     child.tools.register({
       name: 'tiiny_text_to_video',
-      timeoutMs: 3000000,
+      timeoutMs: 4 * 60 * 60 * 1000,
       description: 'Generate a short video from a text prompt on the Tiiny (for example MiniMax-H3-Turbo, which needs about half the NPU). '
         + 'Queues the job, polls it, and saves the .mp4. Video models are large, so this may unload other models to make room. '
         + 'UNVERIFIED on this firmware: the download shape has not been observed against a completed generation, so a failure reports exactly what the service returned.',

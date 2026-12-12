@@ -84,7 +84,7 @@ lists what is running and tries to present each one as an OpenAI endpoint.
 | Image generation | `/v1/images/generations` | ❌ `500 internal_error` even with a loaded, listed model and a valid prompt |
 | Image edit | `/v1/images/edits` | ⚠️ exists and validates input (`at least one image is required`) but generation through the hub was not completed |
 | 3D (Hunyuan3D) | `/v1/3d/tasks` + `/v1/3d/tasks/<id>` | ✅ staged tasks through the hub; artifacts at `/v1/3d/tasks/<id>/artifacts/<aid>` under `result.output.artifacts[]` |
-| Video | `/v1/videos` + `/v1/videos/<id>` | ⚠️ endpoints exist and validate input; no completed generation observed (the model needs ~half the NPU) |
+| Video | `/v1/videos` + `/v1/videos/<id>` | ⚠️ create/poll verified (**~60 minutes** per clip on MiniMax-H3-Turbo); the finished file is **not retrievable** |
 | Music | — | ❌ no hub route, nothing on the agents service, instance port refused where tested |
 | ASR | `/v1/audio/transcriptions` | not exercised by this plugin |
 
@@ -130,6 +130,22 @@ allowed inputs/params, learned from the device's own validation errors:
 Two traps: **params are per stage** (`runtime_profile` on `texture` is a 400), and
 the service runs **one task at a time** (`SERVER_BUSY` otherwise). A shape task
 takes about 15 minutes on this device, most of it volume decoding.
+
+**Video is a job queue, and it is slow.** `POST /v1/videos {prompt, model?}` answers
+`{id: "video_…", object: "video", model, status: "queued", progress, created_at,
+completed_at, expires_at, size, seconds, frames, fps, error, usage}`;
+`GET /v1/videos/<id>` reports `status` (`queued` → `in_progress` → `completed`) and
+`progress` 0-100. On this device one clip took roughly **90 minutes** at 25%
+after 24 minutes, with the model pinned at 49% NPU and `active_request_count: 1`.
+Plan for a long job, not a request. `GET /v1/videos` lists jobs.
+
+**A completed video is not downloadable on 0.1.62.** A real run finished with
+`{status: "completed", size: "1344x768", seconds: "5.125", frames: 124, fps: 24,
+expires_at: created+7200}`, and *within 90 seconds* `GET /v1/videos/<id>` and
+`/v1/videos/<id>/content` both answered `video_not_found` while `GET /v1/videos`
+listed nothing — despite a one-hour `expires_at`. No URL field is ever returned,
+and `/download`, `/file`, `/thumbnail` and `/v1/files/<id>` are 404. The render
+costs about an hour of NPU; the artifact is currently unreachable through the hub.
 
 **There is no text-to-3D model.** All four 3D models in the store take an image.
 Text-to-3D is therefore a composition: render the prompt with an image model,

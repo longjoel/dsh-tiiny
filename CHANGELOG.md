@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.1] - 2026-12-11
+
+### Verified
+
+- **Text-to-video was run end to end on MiniMax-H3-Turbo.** The job API behaves
+  as documented: `POST /v1/videos` returns `{id, status: "queued"}`, polling
+  reports `in_progress` with `progress` 0-100, and completion carries
+  `size: "1344x768", seconds: "5.125", frames: 124, fps: 24`. One 5-second clip
+  took **about an hour** at 49% NPU.
+
+### Fixed
+
+- The video poll ceiling was 45 minutes and would have killed a render that
+  measured ~60. Raised to 3 hours, with the tool's own deadline at 4.
+
+### Known limitation
+
+- **A completed video is not retrievable on this firmware.** Ninety seconds after
+  completion, `/v1/videos/<id>` and `/v1/videos/<id>/content` both answered
+  `video_not_found`, `/v1/videos` listed nothing, and no route returns a URL —
+  despite an `expires_at` an hour out. The tool now reports the rendered
+  metadata and says the file could not be served, instead of a generic failure.
+
 ## [0.20.0] - 2026-12-11
 
 ### Added
