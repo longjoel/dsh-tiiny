@@ -25,6 +25,10 @@ jobs:
       # adapts to whichever it finds.
       - name: Route smoke test
         run: npm run routes
+      # A finished background image must be injected as context, not queued as a
+      # turn: twelve renders once left twelve turns stuck in the composer.
+      - name: Inbox delivery test
+        run: npm run inbox
       # Request shapes only — no device in CI. Live firmware behaviour is
       # `npm run drift` on a machine with a Tiiny attached.
       - name: Request-shape drift check
