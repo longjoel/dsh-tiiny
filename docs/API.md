@@ -84,7 +84,7 @@ lists what is running and tries to present each one as an OpenAI endpoint.
 | Image generation | `/v1/images/generations` | ❌ `500 internal_error` even with a loaded, listed model and a valid prompt |
 | Image edit | `/v1/images/edits` | ⚠️ exists and validates input (`at least one image is required`) but generation through the hub was not completed |
 | 3D (Hunyuan3D) | `/v1/3d/tasks` + `/v1/3d/tasks/<id>` | ✅ staged tasks through the hub; artifacts at `/v1/3d/tasks/<id>/artifacts/<aid>` under `result.output.artifacts[]` |
-| Video | `/v1/videos` + `/v1/videos/<id>` | ✅ verified end to end (**~60 minutes** per clip on MiniMax-H3-Turbo; MP4 at `/content`) |
+| Video | `/v1/videos` + `/v1/videos/<id>` | ✅ verified end to end (LTX-2.5-distilled: **139 s** at 768x512; MP4 at `/content`) |
 | Music | — | ❌ no hub route, nothing on the agents service, instance port refused where tested |
 | ASR | `/v1/audio/transcriptions` | not exercised by this plugin |
 
@@ -138,6 +138,22 @@ completed_at, expires_at, size, seconds, frames, fps, error, usage}`;
 `progress` 0-100. On this device one clip took roughly **90 minutes** at 25%
 after 24 minutes, with the model pinned at 49% NPU and `active_request_count: 1`.
 Plan for a long job, not a request. `GET /v1/videos` lists jobs.
+
+**Video models differ in speed by more than 7x, and in which fields they accept.**
+Measured on firmware 0.1.62, both rendering 5 s with audio:
+
+| Model | Resolution | Render | NPU | Request fields |
+| --- | --- | --- | --- | --- |
+| `Lightricks/LTX-2.5-distilled` (22B) | 768x512 | **139 s** | 46% | `width`, `height` **required**, plus `seconds`, `fps` |
+| `Lightricks/LTX-2.5-distilled` (22B) | 1344x768 | **480 s** | 46% | same |
+| `lightx2v/MiniMax-H3-Turbo` (33B) | 1344x768 | **3603 s** | 49% | ignores `width`/`height`, renders about 5 s regardless |
+
+LTX is the practical choice — 7.5x faster at the same resolution, and it loads in
+11 s. **Prompt style decides quality**: "a single red apple on a white table"
+produced an unrelated scene (a man holding an apple), while "Close-up product
+photograph of one red apple resting on an empty white tabletop, plain white
+background, soft studio lighting, static camera, no people" produced exactly that.
+Describe subject, framing, lighting and camera movement.
 
 **The video model needs headroom beyond its reported share.** MiniMax-H3-Turbo
 reports 49% NPU, but a run with only 3% free failed at 15% with

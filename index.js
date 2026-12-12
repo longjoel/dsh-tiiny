@@ -1339,10 +1339,16 @@ async function runImageTo3D(config, { image, mediaType, name, quality, signal, o
  * from a completed generation. The tool reports exactly what it received if the
  * poll or the download does not match, rather than guessing silently.
  */
-async function runTextToVideo(config, { prompt, model = null, image = null, signal, onProgress, seconds = null }) {
+async function runTextToVideo(config, { prompt, model = null, image = null, signal, onProgress, seconds = null, width = null, height = null, fps = null }) {
+  // The video endpoint takes model-specific fields: MiniMax ignores unknown keys
+  // and picks its own size, while LTX requires width and height and rejects the
+  // request without them ("width must be a positive integer").
   const body = { prompt }
   if (model) body.model = model
-  if (seconds !== null) body.duration = seconds
+  if (seconds !== null) body.seconds = seconds
+  if (width !== null) body.width = width
+  if (height !== null) body.height = height
+  if (fps !== null) body.fps = fps
   const notes = []
   let created
   if (image) {
@@ -4205,13 +4211,18 @@ export function apply(ctx, config = {}) {
     child.tools.register({
       name: 'tiiny_text_to_video',
       timeoutMs: 4 * 60 * 60 * 1000,
-      description: 'Generate a short video from a text prompt on the Tiiny (for example MiniMax-H3-Turbo, which needs about half the NPU). '
-        + 'Queues the job, polls it, and saves the .mp4. Video models are large, so this may unload other models to make room. '
-        + 'UNVERIFIED on this firmware: the download shape has not been observed against a completed generation, so a failure reports exactly what the service returned.',
+      description: 'Generate a short video from a text prompt on the Tiiny, then save the .mp4. '
+        + 'MEASURED on firmware 0.1.62: Lightricks/LTX-2.5-distilled rendered 5 s at 768x512 in 139 s and at 1344x768 in 480 s (46% NPU, needs width+height); '
+        + 'lightx2v/MiniMax-H3-Turbo took 3603 s for 1344x768 (49% NPU, needs most of the device free). Prefer LTX for iteration. '
+        + 'Prompt style matters: a terse prompt can produce an unrelated scene, so describe the shot (subject, framing, lighting, camera movement). '
+        + 'Poll often: the finished file is served at /v1/videos/<id>/content for a limited time.',
       parameters: params({
         prompt: { type: 'string', description: 'What happens in the shot, with camera and style cues.' },
         model: { type: 'string', description: 'Video model id. Omit to use whatever video model is running, else the first installed.' },
-        seconds: { type: 'number', description: 'Requested clip length in seconds, when the service honours it.' },
+        seconds: { type: 'number', description: 'Requested clip length in seconds (Lightricks/LTX-2.5-distilled honours it; MiniMax ignores it and renders about 5 s).' },
+        width: { type: 'integer', description: 'Frame width. REQUIRED by Lightricks/LTX-2.5-distilled, which rejects a request without width and height; MiniMax ignores it.' },
+        height: { type: 'integer', description: 'Frame height. Required with width for LTX-2.5-distilled.' },
+        fps: { type: 'integer', description: 'Output frame rate (LTX accepts 24).' },
         image_path: { type: 'string', description: 'Optional start frame, relative to the working directory.' },
         save_path: { type: 'string', description: 'Where to save the .mp4. Omit for tiiny-videos/.' },
         background: { type: 'boolean', description: 'Default true: return a job id at once and collect it with tiiny_jobs.' },
@@ -4248,7 +4259,10 @@ export function apply(ctx, config = {}) {
           startImage = { data, mediaType, name: basename(p) }
         }
         const work = async ({ signal, onProgress }) => {
-          const result = await runTextToVideo(config, { prompt, model: args.model ?? null, image: startImage, signal, onProgress, seconds: args.seconds ?? null })
+          const result = await runTextToVideo(config, {
+            prompt, model: args.model ?? null, image: startImage, signal, onProgress,
+            seconds: args.seconds ?? null, width: args.width ?? null, height: args.height ?? null, fps: args.fps ?? null,
+          })
           mkdirSync(dirname(target), { recursive: true })
           writeFileSync(target, result.bytes)
           await restoreChatModel(config, exec)

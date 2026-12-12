@@ -25,6 +25,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rejects ("type arrays are not supported"). Every such field now uses a
   `oneOf` with an explicit `null` branch, which validates the same shapes.
 
+## [0.21.0] - 2026-12-11
+
+### Added
+
+- **`tiiny_text_to_video` supports `width`, `height` and `fps`**, which
+  `Lightricks/LTX-2.5-distilled` requires — it rejects a request without
+  dimensions ("width must be a positive integer"), where MiniMax ignores them and
+  picks its own size. The tool would have failed outright on LTX without this.
+
+### Measured
+
+Both models rendering 5 s with audio on firmware 0.1.62:
+
+| Model | Resolution | Render | NPU |
+| --- | --- | --- | --- |
+| LTX-2.5-distilled (22B) | 768x512 | **139 s** | 46% |
+| LTX-2.5-distilled (22B) | 1344x768 | **480 s** | 46% |
+| MiniMax-H3-Turbo (33B) | 1344x768 | **3603 s** | 49% |
+
+LTX is 7.5x faster at the same resolution and loads in 11 s, so it is now the
+recommended default for iteration; the tool description says so.
+
+### Documented
+
+- **Prompt style decides video quality.** A terse prompt produced an unrelated
+  scene; an explicit one ("close-up product photograph, plain white background,
+  soft studio lighting, static camera, no people") produced the intended shot.
+
 ## [0.20.2] - 2026-12-11
 
 ### Corrected
