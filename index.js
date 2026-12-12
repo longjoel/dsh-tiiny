@@ -1339,22 +1339,54 @@ async function runImageTo3D(config, { image, mediaType, name, quality, signal, o
  * from a completed generation. The tool reports exactly what it received if the
  * poll or the download does not match, rather than guessing silently.
  */
+// Measured on firmware 0.1.62, both rendering 5 s with audio: LTX-2.5-distilled
+// took 139 s at 768x512 and 480 s at 1344x768 (46% NPU, loads in 11 s), while
+// MiniMax-H3-Turbo took 3603 s at 1344x768 (49% NPU). LTX is 7.5x faster at the
+// same resolution, so it is preferred whenever it is installed.
+const VIDEO_PREFERENCE = ['Lightricks/LTX-2.5-distilled', 'Pika-Labs/Pika-H3-Flex-Turbo', 'lightx2v/MiniMax-H3-Turbo']
+const VIDEO_SIZE_DEFAULTS = { 'Lightricks/LTX-2.5-distilled': { width: 768, height: 512 } }
+
+/** Rank installed video models: preferred ids first, slower models after. */
+function rankVideoModels(models) {
+  const rank = (id) => {
+    const i = VIDEO_PREFERENCE.indexOf(id)
+    return i < 0 ? VIDEO_PREFERENCE.length : i
+  }
+  return [...models].sort((a, b) => rank(a.model_id) - rank(b.model_id))
+}
+
 async function runTextToVideo(config, { prompt, model = null, image = null, signal, onProgress, seconds = null, width = null, height = null, fps = null }) {
   // The video endpoint takes model-specific fields: MiniMax ignores unknown keys
   // and picks its own size, while LTX requires width and height and rejects the
   // request without them ("width must be a positive integer").
-  const body = { prompt }
-  if (model) body.model = model
+  const notes = []
+  let chosen = model
+  let modelLoaded = null
+  if (!chosen) {
+    const picked = await pickVideoModel(config, signal)
+    chosen = picked.model
+    modelLoaded = picked.loaded
+    if (modelLoaded?.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
+  }
+  const sizeDefault = VIDEO_SIZE_DEFAULTS[chosen] ?? null
+  if (sizeDefault && (width === null || height === null)) {
+    width = width ?? sizeDefault.width
+    height = height ?? sizeDefault.height
+    notes.push(`Defaulted to ${width}x${height} for ${chosen}; pass width and height to change it.`)
+  }
+  if (/minimax/i.test(chosen)) {
+    notes.push(`${chosen} is about 7.5x slower than Lightricks/LTX-2.5-distilled for the same output; install LTX if you want faster iteration.`)
+  }
+  const body = { prompt, model: chosen }
   if (seconds !== null) body.seconds = seconds
   if (width !== null) body.width = width
   if (height !== null) body.height = height
   if (fps !== null) body.fps = fps
-  const notes = []
   let created
   if (image) {
     // Extra fields are rejected by strict validators, so try with the image and
     // fall back to a text-only request that names the image in the prompt.
-    const form = multipartForm({ prompt, ...(model ? { model } : {}) }, [{ field: 'image', name: image.name ?? 'start.png', mediaType: image.mediaType ?? 'image/png', data: image.data }])
+    const form = multipartForm({ prompt, model: chosen, ...(width !== null ? { width: String(width), height: String(height) } : {}) }, [{ field: 'image', name: image.name ?? 'start.png', mediaType: image.mediaType ?? 'image/png', data: image.data }])
     try {
       created = await call(config, '/v1/videos', { method: 'POST', host: 'openai.api.tiiny', body: form.body, headers: { 'Content-Type': form.contentType }, signal, timeoutMs: 120000 })
     } catch (error) {
@@ -1411,6 +1443,27 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
     }
     await sleep(5000)
   }
+}
+
+/**
+ * Choose the video model to use: the fastest installed one that is running,
+ * else the fastest installed one (loading it), ranked by VIDEO_PREFERENCE rather
+ * than by whatever the device happens to list first.
+ */
+async function pickVideoModel(config, signal) {
+  const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+  const video = installed.filter((m) => m.type === 'Text-to-Video' || (m.capabilities ?? []).includes('Video') || (m.capabilities ?? []).includes('video'))
+  if (video.length === 0) {
+    throw new Error('No video model is installed. Add one from Settings → Tiiny; Lightricks/LTX-2.5-distilled renders a 5 s clip in about 139 s on this device.')
+  }
+  const ranked = rankVideoModels(video)
+  const state = await deviceModelState(config)
+  const running = ranked.find((m) => state.runningIds.includes(m.model_id))
+  if (running) return { model: running.model_id, loaded: null }
+  const target = ranked[0]
+  const loaded = await ensureModelLoaded(config, target.model_id)
+  if (loaded.state !== 'ready') throw new Error(`Could not load ${target.model_id}: ${loaded.error ?? 'unknown error'}`)
+  return { model: target.model_id, loaded }
 }
 
 /** Download the finished video: hub content route first, then any URL reported. */
@@ -4212,16 +4265,17 @@ export function apply(ctx, config = {}) {
       name: 'tiiny_text_to_video',
       timeoutMs: 4 * 60 * 60 * 1000,
       description: 'Generate a short video from a text prompt on the Tiiny, then save the .mp4. '
-        + 'MEASURED on firmware 0.1.62: Lightricks/LTX-2.5-distilled rendered 5 s at 768x512 in 139 s and at 1344x768 in 480 s (46% NPU, needs width+height); '
-        + 'lightx2v/MiniMax-H3-Turbo took 3603 s for 1344x768 (49% NPU, needs most of the device free). Prefer LTX for iteration. '
-        + 'Prompt style matters: a terse prompt can produce an unrelated scene, so describe the shot (subject, framing, lighting, camera movement). '
-        + 'Poll often: the finished file is served at /v1/videos/<id>/content for a limited time.',
+        + 'Measures on firmware 0.1.62: Lightricks/LTX-2.5-distilled is the recommended model — 5 s at 768x512 in 139 s, or 1344x768 in 480 s, at 46% NPU. '
+        + 'Omit model to use it automatically (it is picked ahead of MiniMax-H3-Turbo, which took 3603 s for the same output). '
+        + 'For LTX, width and height default to 768x512 when omitted. '
+        + 'Prompt style decides quality: a terse prompt can produce an unrelated scene, so describe subject, framing, lighting and camera movement. '
+        + 'The finished file is served at /v1/videos/<id>/content for a limited time, so poll often.',
       parameters: params({
         prompt: { type: 'string', description: 'What happens in the shot, with camera and style cues.' },
-        model: { type: 'string', description: 'Video model id. Omit to use whatever video model is running, else the first installed.' },
+        model: { type: 'string', description: 'Video model id. Omit to use Lightricks/LTX-2.5-distilled (recommended, fastest), else the fastest installed model, loading it if needed.' },
         seconds: { type: 'number', description: 'Requested clip length in seconds (Lightricks/LTX-2.5-distilled honours it; MiniMax ignores it and renders about 5 s).' },
-        width: { type: 'integer', description: 'Frame width. REQUIRED by Lightricks/LTX-2.5-distilled, which rejects a request without width and height; MiniMax ignores it.' },
-        height: { type: 'integer', description: 'Frame height. Required with width for LTX-2.5-distilled.' },
+        width: { type: 'integer', description: 'Frame width. Lightricks/LTX-2.5-distilled requires it; the tool defaults to 768 when omitted.' },
+        height: { type: 'integer', description: 'Frame height. Defaults to 512 with width for LTX.' },
         fps: { type: 'integer', description: 'Output frame rate (LTX accepts 24).' },
         image_path: { type: 'string', description: 'Optional start frame, relative to the working directory.' },
         save_path: { type: 'string', description: 'Where to save the .mp4. Omit for tiiny-videos/.' },

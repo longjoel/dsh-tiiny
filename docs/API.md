@@ -149,7 +149,11 @@ Measured on firmware 0.1.62, both rendering 5 s with audio:
 | `lightx2v/MiniMax-H3-Turbo` (33B) | 1344x768 | **3603 s** | 49% | ignores `width`/`height`, renders about 5 s regardless |
 
 LTX is the practical choice — 7.5x faster at the same resolution, and it loads in
-11 s. **Prompt style decides quality**: "a single red apple on a white table"
+11 s. The plugin therefore ranks it first: `tiiny_text_to_video` without a `model`
+selects LTX-2.5-distilled, loading it if needed, and defaults `width`/`height` to
+768x512 because LTX rejects a request without them. MiniMax remains in the
+preference list behind it, so a device that still has it installed can use it but
+gets a note about the speed difference. **Prompt style decides quality**: "a single red apple on a white table"
 produced an unrelated scene (a man holding an apple), while "Close-up product
 photograph of one red apple resting on an empty white tabletop, plain white
 background, soft studio lighting, static camera, no people" produced exactly that.

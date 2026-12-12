@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.1] - 2026-12-11
+
+### Changed
+
+- **`tiiny_text_to_video` recommends and prefers `Lightricks/LTX-2.5-distilled`.**
+  With no `model` it now ranks installed video models (`LTX-2.5-distilled`,
+  `Pika-H3-Flex-Turbo`, `MiniMax-H3-Turbo`), uses the fastest one that is running,
+  else loads it — instead of leaving the choice to whatever the device listed
+  first.
+- **`width`/`height` default to 768x512 for LTX**, because it rejects a request
+  without dimensions. The result notes say when a default was applied and when a
+  model had to be unloaded to make room.
+- Asking for MiniMax explicitly still works and adds a note that LTX is about
+  7.5x faster for the same output.
+
+### Verified
+
+- A call with no model and no dimensions took **145 s**, selected LTX, defaulted
+  to 768x512, reported the eviction it needed, and produced a valid 5 s AV1+AAC
+  clip.
+
 ## [0.21.0] - 2026-12-11
 
 ### Added

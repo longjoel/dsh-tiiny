@@ -478,7 +478,7 @@ Tiiny Pocket**.
 | `tiiny_image_edit` | Modify an existing image with an edit-capable model |
 | `tiiny_image_to_3d` | Image → textured GLB mesh via Hunyuan3D-2.1 (shape → texture → export) |
 | `tiiny_text_to_3d` | Prompt → textured GLB, by rendering the prompt first (this device has no text-to-3D model) |
-| `tiiny_text_to_video` | Prompt (+ optional start frame) → short `.mp4`. Measured: LTX-2.5-distilled **139 s** at 768x512, MiniMax-H3-Turbo 3603 s |
+| `tiiny_text_to_video` | Prompt (+ optional start frame) → short `.mp4`. **Recommends `Lightricks/LTX-2.5-distilled`** — 139 s at 768x512, 480 s at 1344x768; picked automatically ahead of slower models |
 | `tiiny_music` | Music or a song on a running music model; **unverified** — it reports which endpoint answered |
 | `media_trace` | Raster → clean SVG (color via vtracer, mono via potrace) |
 | `media_svg_render` | Inline SVG text or `.svg` file → PNG at any width |
