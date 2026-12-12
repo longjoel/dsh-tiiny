@@ -565,6 +565,7 @@ and reference preparation. The vector/motion tools additionally need `potrace`,
   `scripts/e2e/assert.sh <workspace>`, which checks files, durations, dimensions,
   GLB magic bytes, refusal behaviour and NPU restoration directly rather than
   trusting the agent's own verdict.
+- CI (`.github/workflows/ci.yml`) runs on a machine with **no Tiiny attached**: lint, the route smoke test (which accepts a clean 503 from the two device routes when none answers), and the device-free drift check.
 - `npm run check` runs everything CI runs: bundle syntax, the route smoke test
   (`test/routes.mjs` — every endpoint with the method it needs and one it should
   reject), the CAD tool test (`test/cad.mjs` — registration, export magic bytes,

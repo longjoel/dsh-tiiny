@@ -58,10 +58,30 @@ function check(name, condition, detail) {
   if (verbose || !condition) console.log(`${condition ? 'ok  ' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`)
 }
 
-// GET routes that must answer 200 without a body.
-for (const path of ['/summary', '/cleanup', '/downloads', '/voices', '/speech/models', '/jobs', '/defaults']) {
+// Whether a device is configured and reachable decides what the two
+// device-dependent routes may answer. Without one they must say so cleanly
+// (503 + a reason) instead of crashing; that is what CI exercises, since a
+// runner has no Tiiny attached.
+const summary = await call('GET', '/summary')
+const deviceAvailable = summary.status === 200
+check('GET /summary answers 200 or a clean 503', summary.status === 200 || summary.status === 503, `got ${summary.status}`)
+if (summary.status === 503) {
+  check('503 /summary carries a reason', typeof summary.json?.error === 'string' && summary.json.error.length > 0, JSON.stringify(summary.json ?? {}).slice(0, 90))
+} else {
+  check('200 /summary carries a device block', summary.json && typeof summary.json === 'object' && 'device' in summary.json, JSON.stringify(summary.json ?? {}).slice(0, 90))
+}
+
+// GET routes that must answer 200 without a body, regardless of the device.
+for (const path of ['/cleanup', '/downloads', '/voices', '/jobs', '/defaults']) {
   const r = await call('GET', path)
   check(`GET ${path} answers 200`, r.status === 200, `got ${r.status}`)
+}
+
+// Device-dependent route: 200 with a model list, or 503 explaining why not.
+{
+  const r = await call('GET', '/speech/models')
+  const ok = deviceAvailable ? (r.status === 200 && Array.isArray(r.json?.models)) : (r.status === 503 && typeof r.json?.error === 'string')
+  check(`GET /speech/models handles ${deviceAvailable ? 'a device' : 'no device'}`, ok, `${r.status} ${JSON.stringify(r.json ?? {}).slice(0, 80)}`)
 }
 
 // GET /defaults must not be shadowed by the POST guard — the 0.17.0 bug.

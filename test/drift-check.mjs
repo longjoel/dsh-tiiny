@@ -19,9 +19,20 @@ const baseline = JSON.parse(readFileSync(join(ROOT, 'test/drift-baseline.json'),
 const offline = process.argv.includes('--offline')
 const asJson = process.argv.includes('--json')
 
-const config = JSON.parse(readFileSync(join(process.env.HOME, '.local/tiiny/config.json'), 'utf8'))
-const address = config.deviceAddress
-const key = config.account?.authKey
+// Offline mode never talks to a device, so it must not require one to be
+// configured: CI has no ~/.local/tiiny/config.json.
+let address = null
+let key = null
+if (!offline) {
+  try {
+    const config = JSON.parse(readFileSync(join(process.env.HOME, '.local/tiiny/config.json'), 'utf8'))
+    address = config.deviceAddress
+    key = config.account?.authKey
+  } catch (error) {
+    console.error('Cannot read ~/.local/tiiny/config.json; run `tiiny login` first, or use --offline.')
+    process.exit(2)
+  }
+}
 
 function call(path, { method = 'GET', host, port = 80, body, timeoutMs = 20000 } = {}) {
   return new Promise((resolve) => {

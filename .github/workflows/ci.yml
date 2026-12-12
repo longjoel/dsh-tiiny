@@ -9,16 +9,20 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22
       # Syntax of both bundles.
       - name: Lint
         run: npm run lint
       # Every /tiiny/api route with its method and one it should reject. This
       # catches the class of bug that shipped three times: a route declared
       # after the POST guard, or before the body is read.
+      #
+      # A runner has no Tiiny attached, so the two device-dependent routes are
+      # expected to answer a clean 503 with a reason rather than a 200; the test
+      # adapts to whichever it finds.
       - name: Route smoke test
         run: npm run routes
       # Request shapes only — no device in CI. Live firmware behaviour is

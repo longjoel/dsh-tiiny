@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.2] - 2026-12-12
+
+### Fixed
+
+- **CI was red on every push since 0.20.0, and the reason was in the test.**
+  `GET /summary` and `GET /speech/models` answered 500 on a GitHub runner and 200
+  locally, because both were exercised with no device attached. Neither is now
+  treated as a server fault: with no configured or reachable device they answer
+  **503 with the reason**, which the panel already renders as its error state.
+- The route smoke test adapts to that: it asserts a 200 with a `device` block when
+  a device answers, and a 503 with a reason when none does, so it is meaningful on
+  a laptop and on a runner.
+- `npm run drift:offline` no longer requires `~/.local/tiiny/config.json`; only the
+  live check does, and it now says so instead of crashing.
+
+### Changed
+
+- The workflow moved to `actions/checkout@v5` and `actions/setup-node@v5` on Node
+  22, since `@v4` targets the deprecated Node 20 runtime.
+
 ## [0.21.1] - 2026-12-11
 
 ### Changed

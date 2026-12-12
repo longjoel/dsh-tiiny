@@ -4869,7 +4869,16 @@ export function apply(ctx, config = {}) {
           const url = new URL(req.url ?? '/', 'http://localhost')
           const route = url.pathname.slice('/tiiny/api'.length) || '/'
           if (req.method === 'GET' && (route === '/' || route === '/summary')) {
-            return send(200, await buildSummary(ctx, config))
+            try {
+              return send(200, await buildSummary(ctx, config))
+            } catch (error) {
+              // No configured or reachable device is a service condition, not a
+              // server fault: a 503 with the reason lets the panel show it and
+              // keeps a device-less environment (CI) meaningful.
+              const message = String(error?.message ?? error)
+              if (/no tiiny device address|cannot reach tiiny/i.test(message)) return send(503, { error: message })
+              throw error
+            }
           }
           if (req.method === 'GET' && route === '/files') {
             // Saved voices and the voice studio's renders, for the client's
@@ -4903,7 +4912,13 @@ export function apply(ctx, config = {}) {
             return send(200, await cleanupAudit(config))
           }
           if (req.method === 'GET' && route === '/speech/models') {
-            return send(200, { models: await speechInstances(config) })
+            try {
+              return send(200, { models: await speechInstances(config) })
+            } catch (error) {
+              const message = String(error?.message ?? error)
+              if (/no tiiny device address|cannot reach tiiny/i.test(message)) return send(503, { models: [], error: message })
+              throw error
+            }
           }
           if (req.method === 'GET' && route === '/jobs') {
             const session = url.searchParams.get('session')
