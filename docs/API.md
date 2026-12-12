@@ -84,7 +84,7 @@ lists what is running and tries to present each one as an OpenAI endpoint.
 | Image generation | `/v1/images/generations` | ❌ `500 internal_error` even with a loaded, listed model and a valid prompt |
 | Image edit | `/v1/images/edits` | ⚠️ exists and validates input (`at least one image is required`) but generation through the hub was not completed |
 | 3D (Hunyuan3D) | `/v1/3d/tasks` + `/v1/3d/tasks/<id>` | ✅ staged tasks through the hub; artifacts at `/v1/3d/tasks/<id>/artifacts/<aid>` under `result.output.artifacts[]` |
-| Video | `/v1/videos` + `/v1/videos/<id>` | ⚠️ create/poll verified (**~60 minutes** per clip on MiniMax-H3-Turbo); the finished file is **not retrievable** |
+| Video | `/v1/videos` + `/v1/videos/<id>` | ✅ verified end to end (**~60 minutes** per clip on MiniMax-H3-Turbo; MP4 at `/content`) |
 | Music | — | ❌ no hub route, nothing on the agents service, instance port refused where tested |
 | ASR | `/v1/audio/transcriptions` | not exercised by this plugin |
 
@@ -139,13 +139,29 @@ completed_at, expires_at, size, seconds, frames, fps, error, usage}`;
 after 24 minutes, with the model pinned at 49% NPU and `active_request_count: 1`.
 Plan for a long job, not a request. `GET /v1/videos` lists jobs.
 
-**A completed video is not downloadable on 0.1.62.** A real run finished with
-`{status: "completed", size: "1344x768", seconds: "5.125", frames: 124, fps: 24,
-expires_at: created+7200}`, and *within 90 seconds* `GET /v1/videos/<id>` and
-`/v1/videos/<id>/content` both answered `video_not_found` while `GET /v1/videos`
-listed nothing — despite a one-hour `expires_at`. No URL field is ever returned,
-and `/download`, `/file`, `/thumbnail` and `/v1/files/<id>` are 404. The render
-costs about an hour of NPU; the artifact is currently unreachable through the hub.
+**The video model needs headroom beyond its reported share.** MiniMax-H3-Turbo
+reports 49% NPU, but a run with only 3% free failed at 15% with
+`load hmm model failed: UNINITIALIZED(1)` — it loads an extra submodel mid-render.
+Unload other models first; a run that succeeded had the device nearly to itself.
+
+**Failed jobs persist and can be deleted.** A failed video stays in
+`GET /v1/videos` with `error: {code, message}`, and `DELETE /v1/videos/<id>`
+answers `{"object": "video.deleted", "deleted": true}` — use it to clear a stuck
+job instead of waiting out its expiry.
+
+**Unknown fields are ignored** by `POST /v1/videos`: a request carrying an invented
+key is queued rather than rejected, so there is no probe-by-error way to learn
+the accepted parameters, and no way to make a clip shorter or smaller — the
+output is fixed at about 5 seconds, 1344x768, 24fps.
+
+**Retrieving a finished video works — read it promptly.** A completed job serves
+its file at `GET /v1/videos/<id>/content`: a real run returned a **5,961,942-byte
+MP4** (h264 1344x768 24fps + AAC, 5.2s), fetched both at completion and again four
+minutes later. One earlier completed job answered `video_not_found` a couple of
+minutes after finishing, so treat the window as short and best-effort rather than
+the hour `expires_at` advertises: poll often and grab the bytes as soon as
+`status` is `completed`. `DELETE /v1/videos/<id>` clears a job; failed jobs stay
+listed with their error.
 
 **There is no text-to-3D model.** All four 3D models in the store take an image.
 Text-to-3D is therefore a composition: render the prompt with an image model,

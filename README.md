@@ -13,11 +13,17 @@ images, 3D, speech, and host-side media — from a conversation.
 dsh plugin --profile web add github:longjoel/dsh-tiiny
 ```
 
+The CAD tools (`tiiny_cad`, `tiiny_cad_inspect`) additionally need
+[Sculta](https://github.com/wrong-nebula/sculta), which is an **optional peer
+dependency**: install it where the plugin runs with `npm install sculta-3d`.
+Everything else works without it.
+
 | | |
 | --- | --- |
 | **Speech** | `tiiny_speech` — one tool for a described voice (`describe=`, saved with `name=`), a saved voice (`voice=`), or a preset (`preset=`) — plus `tiiny_speech_voices` to list what exists |
 | **Images** | `tiiny_image_generate`, `tiiny_image_edit` on the device's image models |
 | **3D** | `tiiny_image_to_3d`: Hunyuan3D shape → texture → painted GLB |
+| **Modeling** | `tiiny_cad`, `tiiny_cad_inspect`: parametric parts with Sculta-Pipe, STEP/GLB/3MF export and studio renders — on the host, no device needed |
 | **Device** | `tiiny_status`, `tiiny_models`, `tiiny_load`, `tiiny_unload`, `tiiny_wifi`, `tiiny_jobs` |
 | **Media** | `media_trace`, `media_svg_render`, `media_svg_animate`, `media_keyframes`, `media_assemble` on the host |
 
@@ -463,6 +469,8 @@ Tiiny Pocket**.
 | `tiiny_models` | List installed, store, or running models |
 | `tiiny_load` | Load a downloaded model into NPU memory |
 | `tiiny_unload` | Unload one model, or `model: "all"` |
+| `tiiny_cad` | Model a 3D part locally with Sculta-Pipe, export `.glb/.step/.3mf/.stl/.obj/.svg/.png`, and snapshot with `action` |
+| `tiiny_cad_inspect` | Scene invariants, one part's geometric features, the craftsmanship lint, or the language reference |
 | `tiiny_speech` | Speak in a saved voice, a preset, or with a style instruction |
 | `tiiny_speech_voices` | Speech models, modes, presets, languages, saved voices |
 | `tiiny_wifi` | Wi-Fi status / on / off / disconnect |
@@ -559,7 +567,9 @@ and reference preparation. The vector/motion tools additionally need `potrace`,
   trusting the agent's own verdict.
 - `npm run check` runs everything CI runs: bundle syntax, the route smoke test
   (`test/routes.mjs` — every endpoint with the method it needs and one it should
-  reject), and the offline shape check.
+  reject), the CAD tool test (`test/cad.mjs` — registration, export magic bytes,
+  strict rollback, snapshots, and the inspect reports), and the offline shape
+  check.
 - **After a firmware update**, run `npm run drift`. It re-checks the behaviour
   recorded in `test/drift-baseline.json` against the device and prints which
   claims changed; update `docs/API.md` and the baseline to match. CI runs the
@@ -589,3 +599,7 @@ and reference preparation. The vector/motion tools additionally need `potrace`,
 MIT — see [LICENSE](LICENSE). Voice samples you generate belong to you; do not
 commit `tiiny-voices/` (it is ignored by default). Tiiny hardware and model
 weights are subject to their own terms.
+
+The optional `sculta-3d` peer dependency is **GPL-3.0-or-later**, licensed by its
+own authors. It is installed separately from this package, is not part of it, and
+this plugin's MIT license does not extend to it.

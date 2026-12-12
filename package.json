@@ -1,6 +1,6 @@
 {
   "name": "dsh-tiiny",
-  "version": "0.20.1",
+  "version": "0.20.2",
   "description": "Manage a Tiiny Pocket device from DeepSeek Harness: status, models, image/3D/voice generation, and a Settings panel.",
   "type": "module",
   "main": "index.js",
@@ -39,7 +39,8 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0"
+    "@deepseek-ai/cordis": "~4.1.0",
+    "sculta-3d": "^0.4.6"
   },
   "license": "MIT",
   "keywords": [
@@ -65,6 +66,9 @@
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
       "optional": true
+    },
+    "sculta-3d": {
+      "optional": true
     }
   },
   "scripts": {
@@ -73,6 +77,10 @@
     "routes": "node test/routes.mjs",
     "drift": "node test/drift-check.mjs",
     "drift:offline": "node test/drift-check.mjs --offline",
-    "check": "npm run lint && npm run routes && npm run drift:offline"
+    "check": "npm run lint && npm run routes && npm run cad && npm run drift:offline",
+    "cad": "node test/cad.mjs"
+  },
+  "devDependencies": {
+    "sculta-3d": "^0.4.6"
   }
 }

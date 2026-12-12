@@ -4,6 +4,48 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-11
+
+### Added
+
+- **`tiiny_cad` and `tiiny_cad_inspect` model 3D parts on the host**, with no
+  device and no GPU. Sculta-Pipe scripts build watertight geometry, `out[]`
+  exports `.glb/.step/.3mf/.stl/.obj/.svg/.png`, and `action=checkpoint|undo|
+  rollback|reset` snapshots the conversation's scene. Sculta-Pipe state persists
+  between calls, and `tiiny_cad_inspect` reports per-part features, the
+  craftsmanship lint with its contact graph, or the language reference.
+- **Sculta is an optional peer dependency**, not a dependency: `npm install
+  sculta-3d` enables the CAD tools, and a fresh install without it reports how
+  to add it. This package therefore conveys no GPL-3.0 code and stays MIT.
+
+### Fixed
+
+- **The plugin failed to activate on current Harness releases.** Its output
+  schemas used JSON-Schema `type: [...]` unions, which the tool-schema subset
+  rejects ("type arrays are not supported"). Every such field now uses a
+  `oneOf` with an explicit `null` branch, which validates the same shapes.
+
+## [0.20.2] - 2026-12-11
+
+### Corrected
+
+- **Text-to-video is verified end to end, including retrieval.** The previous
+  release claimed a completed video is not downloadable; that was wrong. A
+  finished job serves its file at `GET /v1/videos/<id>/content` — the run that
+  proved it returned a **5.9 MB MP4** (h264 1344×768 24fps + AAC, 5.2 s), fetched
+  at completion and again four minutes later. The one failure that led to the
+  wrong conclusion was a short, best-effort window, not a missing artifact; the
+  tool now reports the render and suggests a retry instead of blaming the firmware.
+- Documented what actually goes wrong: `MiniMax` reports 49% NPU but loads an
+  extra submodel mid-render and fails at 15% with
+  `load hmm model failed: UNINITIALIZED(1)` when little else is free. Failed jobs
+  stay listed with their error, and `DELETE /v1/videos/<id>` clears them.
+
+### Fixed
+
+- The video failure message names that headroom problem and tells the caller to
+  unload other models first.
+
 ## [0.20.1] - 2026-12-11
 
 ### Verified

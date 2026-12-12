@@ -1,0 +1,28 @@
+# Dining set — Sculta-Pipe source
+#
+# Rebuild with the tiiny_cad tool (or `sculta eval --scene`):
+#   units: mm, Z-up
+#   table: 1600 x 900, top at 760
+#   chair: 450 x 440, seat at 450, back to 970, four instances
+
+units("mm")
+
+# --- table ----------------------------------------------------------------
+_top = box(1600, 900, 40) | bevel(top_rim, 6) | move(0, 0, 740)
+_leg = box(75, 75, 720) | move(0, 0, 360)
+table = _top
+table = table | add(box(1500, 25, 90), at=[(0, -425, 675), (0, 425, 675)])
+table = table | add(box(25, 850, 90), at=[(-775, 0, 675), (775, 0, 675)])
+table = table | add(_leg, at=[(-742, -392, 0), (742, -392, 0), (-742, 392, 0), (742, 392, 0)])
+
+# --- chair prototype: back at -y, so it faces +y --------------------------
+_seat = box(450, 440, 35) | bevel(top_rim, 4) | move(0, 0, 432.5)
+_post = box(40, 40, 415) | move(0, 0, 207.5)
+_chair = _seat
+_chair = _chair | add(_post, at=[(-200, -195, 0), (200, -195, 0), (-200, 195, 0), (200, 195, 0)])
+_chair = _chair | add(box(35, 35, 520), at=[(-200, -195, 710), (200, -195, 710)])
+_chair = _chair | add(box(420, 20, 70), at=[(0, -195, 690), (0, -195, 800), (0, -195, 910)])
+_chair = _chair | add(box(20, 385, 20), at=[(-200, 0, 150), (200, 0, 150)])
+
+# --- four chairs, tucked to the table ------------------------------------
+inst(_chair, at=[(-420, -700, 0), (420, -700, 0), (-420, 700, 0), (420, 700, 0)], rot=[(0, 0, 0), (0, 0, 0), (0, 0, 180), (0, 0, 180)], group="dining/chairs", name="chair")

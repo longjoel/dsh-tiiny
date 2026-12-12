@@ -1373,7 +1373,15 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
     const status = String(job?.status ?? '').toLowerCase()
     const percent = typeof job?.progress === 'number' ? Math.round(job.progress) : null
     onProgress?.({ line: `video ${status || 'running'}${percent === null ? '' : ` ${percent}%`}`, stage: 'video', percent, eta: null })
-    if (status === 'failed' || job?.error) throw new Error(`Video generation failed: ${job?.error ?? job?.message ?? 'unknown error'}`)
+    if (status === 'failed' || job?.error) {
+      const detail = typeof job?.error === 'object' ? (job.error.message ?? JSON.stringify(job.error)) : (job?.error ?? job?.message)
+      // Seen on 0.1.62: MiniMax reports ~49% NPU but loads an extra submodel
+      // mid-render ("load hmm model failed: UNINITIALIZED(1)") when little else is
+      // free, so a device with other models loaded fails partway through.
+      const headroom = /hmm model|UNINITIALIZED/i.test(String(detail))
+      throw new Error(`Video generation failed at ${percent ?? 0}%: ${detail}`
+        + (headroom ? '. The video model needs more free NPU than it advertises; unload other models (tiiny_unload) and retry.' : ''))
+    }
     if (status === 'completed' || status === 'succeeded' || job?.url || job?.video_url) {
       const url = job?.url ?? job?.video_url ?? job?.output?.[0]?.url ?? null
       const bytes = await fetchVideoBytes(config, id, job, signal)
@@ -1384,10 +1392,13 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
         // The file appears not to be retained by the hub; say exactly that.
         const meta = [job?.seconds && `${job.seconds}s`, job?.size, job?.frames && `${job.frames} frames`, job?.fps && `${job.fps} fps`]
           .filter(Boolean).join(', ')
-        throw new Error(`The video rendered (${meta || 'metadata unavailable'}) but the device did not serve the file: `
-          + `/v1/videos/${id}/content answers video_not_found and /v1/videos lists nothing. `
-          + `On firmware 0.1.62 the hub reports completion without retaining a downloadable artifact. `
-          + `The finished clip may exist on the model instance (port ${'unknown'}), which is not reachable from here.`
+        // Retrieval does work: `/v1/videos/<id>/content` returns the MP4 and was
+        // read minutes after completion. It has also been seen to answer
+        // video_not_found for a finished clip, so report the render rather than
+        // claiming the file never existed.
+        throw new Error(`The video rendered (${meta || 'metadata unavailable'}) but the device did not serve the file `
+          + `(/v1/videos/${id}/content did not return bytes). The clip may have expired or been cleared; `
+          + `check tiiny_jobs or retry, and note that each retry costs about an hour of NPU.`
         )
       }
       return { bytes, model: job?.model ?? model ?? 'video', filename: job?.filename ?? `video-${id}.mp4`, url, notes }
@@ -3121,14 +3132,14 @@ function jobsOutput() {
     required: ['id', 'status'],
     properties: {
       id: { type: 'string', description: 'The job id; the same id job_output and job_kill accept.' },
-      kind: { type: ['string', 'null'], description: 'image, speech, 3d, download, prune…' },
-      label: { type: ['string', 'null'] },
+      kind: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'image, speech, 3d, download, prune…' },
+      label: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       status: { type: 'string', description: 'running, completed, failed, or killed.' },
-      progress: { type: ['string', 'null'], description: 'The producer\'s latest progress line.' },
-      percent: { type: ['number', 'null'] },
-      result: { type: ['string', 'null'], description: 'On completion, typically "Audio saved …" or "Image saved …" with the path.' },
-      error: { type: ['string', 'null'] },
-      elapsedSec: { type: ['integer', 'null'] },
+      progress: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'The producer\'s latest progress line.' },
+      percent: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+      result: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'On completion, typically "Audio saved …" or "Image saved …" with the path.' },
+      error: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      elapsedSec: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
     },
   }
   return {
@@ -3138,7 +3149,7 @@ function jobsOutput() {
       required: ['text', 'jobs'],
       properties: {
         text: { type: 'string', description: 'The same information as readable text.' },
-        jobId: { type: ['string', 'null'], description: 'The requested id, when job_id was given.' },
+        jobId: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'The requested id, when job_id was given.' },
         job: { ...jobShape, description: 'The requested job, when job_id was given and found.' },
         jobs: { type: 'array', items: jobShape, description: 'Every Tiiny job in this conversation.' },
       },
@@ -3157,15 +3168,15 @@ function statusOutput() {
       properties: {
         address: { type: 'string', description: 'Device address this status came from.' },
         text: { type: 'string', description: 'The same status as readable text.' },
-        npuUsed: { type: ['integer', 'null'], description: 'NPU units in use (0-100 scale on this device).' },
-        npuFree: { type: ['integer', 'null'], description: 'Free NPU units; load a model when this is too small.' },
-        npuTotal: { type: ['integer', 'null'] },
+        npuUsed: { oneOf: [{ type: 'integer' }, { type: 'null' }], description: 'NPU units in use (0-100 scale on this device).' },
+        npuFree: { oneOf: [{ type: 'integer' }, { type: 'null' }], description: 'Free NPU units; load a model when this is too small.' },
+        npuTotal: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
         loaded: {
           type: 'array',
           description: 'Models currently held in NPU memory.',
           items: {
             type: 'object', additionalProperties: false, required: ['model'],
-            properties: { model: { type: 'string' }, npuPercent: { type: ['integer', 'null'] }, status: { type: ['string', 'null'] } },
+            properties: { model: { type: 'string' }, npuPercent: { oneOf: [{ type: 'integer' }, { type: 'null' }] }, status: { oneOf: [{ type: 'string' }, { type: 'null' }] } },
           },
         },
         running: {
@@ -3173,12 +3184,12 @@ function statusOutput() {
           description: 'Models with a serving instance, and the port it listens on.',
           items: {
             type: 'object', additionalProperties: false, required: ['model'],
-            properties: { model: { type: 'string' }, port: { type: ['integer', 'null'] } },
+            properties: { model: { type: 'string' }, port: { oneOf: [{ type: 'integer' }, { type: 'null' }] } },
           },
         },
         pending: { type: 'array', items: { type: 'string' }, description: 'Models the device is loading now.' },
-        cpuPercent: { type: ['number', 'null'] },
-        memoryPercent: { type: ['number', 'null'] },
+        cpuPercent: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+        memoryPercent: { oneOf: [{ type: 'number' }, { type: 'null' }] },
       },
     },
     render: (_args, value) => [{ type: 'text', text: value?.text ?? '' }],
@@ -3602,6 +3613,41 @@ function startSettingsJob(ctx, { kind, label, work }) {
   return entry.id
 }
 
+// ---------------------------------------------------------------------------
+// Sculta-Pipe CAD: local parametric 3D modeling on the plugin's own WASM engine.
+// No device, no GPU, no network. Scripts and parts persist per conversation.
+// ---------------------------------------------------------------------------
+
+/** Export formats Sculta writes, chosen by file extension. */
+const CAD_EXPORT_FORMATS = new Set(['glb', 'step', '3mf', 'stl', 'obj', 'svg', 'png'])
+
+/** "part.STP" and "part.step" are the same format. */
+function cadFormatFor(target) {
+  const dot = target.lastIndexOf('.')
+  if (dot < 0) return undefined
+  const extension = target.slice(dot + 1).toLowerCase()
+  return extension === 'stp' ? 'step' : extension
+}
+
+/** Write one export path from a live session; returns a one-line receipt. */
+function writeCadExport(session, target, { part, size, view, scene }) {
+  const format = cadFormatFor(target)
+  if (format === undefined || !CAD_EXPORT_FORMATS.has(format)) {
+    throw new Error(`Unsupported export "${target}"; use one of ${[...CAD_EXPORT_FORMATS].join(', ')}.`)
+  }
+  const absolute = resolve(target)
+  let bytes
+  if (scene && format === 'png') bytes = session.exportScenePngBytes(size, view)
+  else if (scene && format === 'svg') bytes = Buffer.from(session.exportSceneSvg(), 'utf8')
+  else if (scene) bytes = session.exportSceneBytes(format)
+  else if (format === 'png') bytes = session.exportViewPngBytes({ part, size, view, scene: false })
+  else bytes = session.exportBytes(format, { part })
+  const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes)
+  mkdirSync(dirname(absolute), { recursive: true })
+  writeFileSync(absolute, buffer)
+  return `${absolute} (${buffer.length} bytes)`
+}
+
 export function apply(ctx, config = {}) {
   ctx.tools.register(textTool({
     name: 'tiiny_status',
@@ -3735,6 +3781,124 @@ export function apply(ctx, config = {}) {
         job: null,
         jobs: all.map(shape),
       }
+    },
+  }))
+
+  // -------------------------------------------------------------------------
+  // Sculta CAD: local parametric modeling, available with no device attached.
+  // -------------------------------------------------------------------------
+  const cadSessions = new Map()
+  const CAD_SESSION_LIMIT = 4
+  let cadEnginePromise = null
+
+  async function cadEngine() {
+    if (cadEnginePromise === null) {
+      cadEnginePromise = import('sculta-3d')
+        .then((module) => module.loadSculta())
+        .catch((error) => {
+          // An optional peer may be absent, and a failed load must not poison
+          // every later call with the same rejection.
+          cadEnginePromise = null
+          if (error?.code === 'ERR_MODULE_NOT_FOUND') {
+            throw new Error('Sculta is not installed, so the CAD tools cannot model anything yet. '
+              + 'Install it once where this plugin runs: `npm install sculta-3d` (an optional peer dependency).')
+          }
+          throw error
+        })
+    }
+    return await cadEnginePromise
+  }
+
+  /** One session per conversation, so scripts, parts and `tx` snapshots persist. */
+  async function cadSessionFor(exec) {
+    const key = exec?.agent?.id ?? 'default'
+    const held = cadSessions.get(key)
+    if (held !== undefined) {
+      // Refresh insertion order: the least recently used session is evicted first.
+      cadSessions.delete(key)
+      cadSessions.set(key, held)
+      return held
+    }
+    const session = (await cadEngine()).createSession()
+    cadSessions.set(key, session)
+    for (const [otherKey, otherSession] of cadSessions) {
+      if (cadSessions.size <= CAD_SESSION_LIMIT) break
+      cadSessions.delete(otherKey)
+      try { otherSession.free() } catch { /* a session freed twice is not fatal */ }
+    }
+    return session
+  }
+
+  ctx.tools.register(textTool({
+    name: 'tiiny_cad',
+    description: 'Model a 3D part locally with Sculta-Pipe; no device and no GPU involved. '
+      + 'code is a Sculta-Pipe script such as "part = box(4, 2, 0.4) | cut(cyl(0.5, 1))"; the scene persists between calls in this conversation. '
+      + 'out[] writes .glb/.step/.3mf/.stl/.obj/.svg/.png files. '
+      + 'action=checkpoint|undo|rollback|reset manages snapshots instead of evaluating code.',
+    parameters: params({
+      code: { type: 'string', description: 'Sculta-Pipe script. Required for action=eval.' },
+      action: { type: 'string', enum: ['eval', 'checkpoint', 'undo', 'rollback', 'reset'], description: 'Defaults to eval.' },
+      tag: { type: 'string', description: 'Checkpoint label, for action=checkpoint.' },
+      out: { type: 'array', items: { type: 'string' }, description: 'Files to export; the extension picks the format.' },
+      part: { type: 'string', description: 'Part to export; defaults to the last one assigned.' },
+      scene: { type: 'boolean', description: 'Export every named part together (glb, png or svg).' },
+      size: { type: 'integer', description: 'PNG render size in pixels.' },
+      view: { type: 'string', enum: ['quad', 'front', 'back', 'right', 'left', 'top', 'iso'], description: 'PNG camera view; defaults to quad.' },
+      unit: { type: 'string', enum: ['m', 'cm', 'mm', 'um', 'in', 'ft'], description: 'Model unit; defaults to metres.' },
+      strict: { type: 'boolean', description: 'Roll back when the manifold checks fail. Defaults to true.' },
+    }),
+    async execute(args, exec) {
+      const session = await cadSessionFor(exec)
+      const action = args.action ?? 'eval'
+      if (action !== 'eval') {
+        if (!['checkpoint', 'undo', 'rollback', 'reset'].includes(action)) {
+          throw new Error(`Unsupported action "${action}". Use eval, checkpoint, undo, rollback, or reset.`)
+        }
+        return session.tx(action, args.tag === undefined ? undefined : String(args.tag))
+      }
+      const code = String(args.code ?? '').trim()
+      if (!code) throw new Error('code is required for action=eval.')
+      const options = { strict: args.strict ?? true }
+      if (args.unit !== undefined) options.unit = String(args.unit)
+      const observation = session.eval(code, options)
+      if (!observation.ok) throw new Error(observation.text || 'Sculta rejected the script.')
+      const lines = [observation.text]
+      const part = args.part === undefined ? undefined : String(args.part)
+      const size = Number.isInteger(args.size) && args.size > 0 ? args.size : undefined
+      const view = args.view === undefined ? undefined : String(args.view)
+      const scene = args.scene === true
+      for (const target of Array.isArray(args.out) ? args.out : []) {
+        lines.push(`exported ${writeCadExport(session, String(target), { part, size, view, scene })}`)
+      }
+      return lines.join('\n')
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'tiiny_cad_inspect',
+    description: 'Inspect the local Sculta CAD scene: geometric facts for one part (planes, bores, symmetry, wall thickness), '
+      + 'the craftsmanship lint with its assembly contact graph, the scene invariants, or a Sculta-Pipe language reference. '
+      + 'With no arguments it reports the whole scene.',
+    parameters: params({
+      part: { type: 'string', description: "Report one part's compiled geometric features." },
+      lint: { type: 'boolean', description: 'Run the geometric lint and contact graph.' },
+      topic: { type: 'string', enum: ['deform', 'curves', 'uv', 'remesh', 'scene'], description: 'Return that language section.' },
+      spec: { type: 'boolean', description: 'Return the compact Sculta-Pipe language reference.' },
+    }),
+    async execute(args, exec) {
+      if (args.spec === true) return (await cadEngine()).spec()
+      if (args.topic !== undefined) return (await cadEngine()).specTopic(String(args.topic))
+      const session = await cadSessionFor(exec)
+      // Both reports carry a curated `text`; the raw JSON is the fallback.
+      if (args.lint === true) {
+        const report = session.lint()
+        return typeof report?.text === 'string' ? report.text : JSON.stringify(report)
+      }
+      if (args.part !== undefined) {
+        const result = session.features(String(args.part))
+        return typeof result?.text === 'string' ? result.text : JSON.stringify(result)
+      }
+      return session.inspect().text
     },
   }))
 
