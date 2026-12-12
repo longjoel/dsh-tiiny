@@ -33,7 +33,9 @@ const frame = { data: Buffer.from([137, 80, 78, 71]), mediaType: 'image/png', na
 const tooLong = await refusal({ seconds: 7 })
 check('a duration other than 5 s is refused', /Only 5-second clips/.test(tooLong ?? ''), String(tooLong).slice(0, 90))
 
-const conditionedSmall = await refusal({ image: frame, width: 768, height: 512 })
+// Pass the model explicitly so the guard is reached without a device: argument
+// checks must not depend on resolving one.
+const conditionedSmall = await refusal({ image: frame, width: 768, height: 512, model: 'Lightricks/LTX-2.5-distilled' })
 check('768x512 with a start frame is refused', /kernel fault/.test(conditionedSmall ?? ''), String(conditionedSmall).slice(0, 90))
 
 // Preference: LTX ahead of MiniMax, unknown models last.

@@ -1368,6 +1368,14 @@ function rankVideoModels(models) {
 }
 
 async function runTextToVideo(config, { prompt, model = null, image = null, signal, onProgress, seconds = null, width = null, height = null, fps = null }) {
+  // Reject impossible requests before touching the device: the canvases declare
+  // exactly one duration (5 s, 121 frames, 24 fps), and another length is accepted
+  // at submit only to fail later with "LTX frame count is not declared".
+  if (seconds !== null && Number(seconds) !== 5) {
+    throw new Error(`Only 5-second clips are supported: the device declares one canvas per size (5 s, 121 frames, 24 fps), `
+      + `and ${seconds} s fails with "LTX frame count is not declared for this canvas". `
+      + 'Get shorter shots from the edit — trim, crossfade and hold — not from the duration.')
+  }
   // The video endpoint takes model-specific fields: MiniMax ignores unknown keys
   // and picks its own size, while LTX requires width and height and rejects the
   // request without them ("width must be a positive integer").
@@ -1380,24 +1388,18 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
     modelLoaded = picked.loaded
     if (modelLoaded?.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
   }
-  // Verified on this firmware: the video canvases declare exactly one duration
-  // (5 s, 121 frames, 24 fps). Another length is accepted at submit and then
-  // fails the job with "LTX frame count is not declared for this canvas".
-  if (seconds !== null && Number(seconds) !== 5) {
-    throw new Error(`Only 5-second clips are supported: the device declares one canvas per size (5 s, 121 frames, 24 fps), `
-      + `and ${seconds} s fails with "LTX frame count is not declared for this canvas". `
-      + 'Get shorter shots from the edit — trim, crossfade and hold — not from the duration.')
-  }
-  // Conditioning on a start frame kernel-faults on the 768x512 canvas (ERR_KERNEL
-  // on the hmm submodel after ~25 minutes) but renders cleanly at 1344x768.
-  if (image && (width === null || height === null)) {
-    width = 1344
-    height = 768
-    notes.push('A start frame defaults to 1344x768: conditioning kernel-faults on the 768x512 canvas.')
-  }
-  if (image && width === 768 && height === 512) {
-    throw new Error('768x512 with a start frame fails after about 25 minutes with a kernel fault (ERR_KERNEL on the hmm submodel). '
-      + 'Use the 1344x768 canvas for conditioned renders; 768x512 is only reliable for text-only clips.')
+  // LTX only: conditioning on a start frame kernel-faults on the 768x512 canvas
+  // (ERR_KERNEL on the hmm submodel after ~25 minutes) but renders at 1344x768.
+  if (image && /ltx/i.test(chosen)) {
+    if (width === null || height === null) {
+      width = 1344
+      height = 768
+      notes.push('A start frame defaults to 1344x768: conditioning kernel-faults on the 768x512 canvas.')
+    }
+    if (Number(width) === 768 && Number(height) === 512) {
+      throw new Error('768x512 with a start frame fails after about 25 minutes with a kernel fault (ERR_KERNEL on the hmm submodel). '
+        + 'Use the 1344x768 canvas for conditioned renders; 768x512 is only reliable for text-only clips.')
+    }
   }
   const sizeDefault = VIDEO_SIZE_DEFAULTS[chosen] ?? null
   if (sizeDefault && (width === null || height === null)) {
