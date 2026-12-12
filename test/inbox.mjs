@@ -1,3 +1,6 @@
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
 // A finished background image must not become a turn of its own.
 // Which inbox method does a finished background image use?
 const calls = []
@@ -19,7 +22,10 @@ Object.assign(node, {
   effect: () => {}, on: () => () => {}, webServer: { register: () => () => {} },
   get: (s) => services[s], inject: (n, cb) => cb(node),
 })
-const mod = await import('file:///var/home/longjoel/dsh-tiiny-plugin/index.js')
+// Resolve against this file, never a developer's absolute path, so the test
+// runs on any machine and in CI.
+const here = dirname(fileURLToPath(import.meta.url))   // .../test
+const mod = await import(pathToFileURL(join(here, '..', 'index.js')).href)
 mod.apply(node, {})
 // Call the internal helper through the same path finishImage uses.
 const notify = mod.__inboxTesting?.notifyBackgroundImage
