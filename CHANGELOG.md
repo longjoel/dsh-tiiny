@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.0] - 2026-12-12
+
+### Added
+
+- **A game-prop showcase modelled entirely in Sculta-Pipe**: a fantasy sword —
+  leaf blade with a fuller, flared gold quillons with ball tips, wrapped grip with
+  rings, and a garnet pommel — and a kite shield with a domed boss, riveted rim,
+  and a bottom spike. Source in
+  [`examples/fantasy-sword-and-shield.sculta`](examples/fantasy-sword-and-shield.sculta),
+  exported as one scene (`fantasy-props.glb`: two nodes, ten PBR materials) plus
+  four-view and isometric renders under `docs/media/`.
+- Both props are watertight with no non-manifold edges — sword 5,097 verts /
+  10,202 faces, shield 2,145 / 4,294 — modelled and exported in **under a second**
+  with no device involved.
+
 ## [0.22.0] - 2026-12-12
 
 ### Added

@@ -436,7 +436,30 @@ OK [102.24ms] parts=1
 | Inspect | `tiiny_cad_inspect part="bracket"` for planes, bores, symmetry and wall thickness; `lint: true` for the craftsmanship check with an assembly contact graph; `topic` for the pipe language reference |
 
 The scene persists between calls in a conversation, so a model can refine one
-part across turns. `test/cad.mjs` covers registration, evaluation, exports,
+part across turns.
+
+### Showcase: game props
+
+Two props modelled entirely in Sculta-Pipe — a leaf blade with a fuller, flared
+gold quillons and a garnet pommel, and a kite shield with a domed boss, riveted
+rim and a bottom spike. Source:
+[`examples/fantasy-sword-and-shield.sculta`](examples/fantasy-sword-and-shield.sculta).
+
+![Fantasy sword and shield, isometric render](docs/media/fantasy-props-hero.png)
+
+```
+OK [840.89ms] parts=2 unit=cm
+- shield: V=2145 F=4294 WT=ok NM=0 B=0 g=4 vol=7257.596 size=[37.95,11.50,62.09]
+- sword:  V=5097 F=10202 WT=ok NM=0 B=0 g=3 vol=1018.515 size=[27.15,10.84,100.50]
+```
+
+Both are watertight (`WT=ok`) with no non-manifold edges (`NM=0`), exported as one
+scene — [`fantasy-props.glb`](docs/media/fantasy-props.glb), two nodes, ten PBR
+materials, ready to drop into an engine.
+
+More renders: [sword · four views](docs/media/fantasy-sword.png) ·
+[shield · four views](docs/media/fantasy-shield.png) ·
+[both · four views](docs/media/fantasy-props.png). `test/cad.mjs` covers registration, evaluation, exports,
 persistence, snapshots and the inspect reports — it skips cleanly where Sculta is
 not installed, which is why the CI step is optional.
 
