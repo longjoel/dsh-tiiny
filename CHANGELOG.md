@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.1] - 2026-12-12
+
+### Fixed
+
+- **Two parts of the shield were floating.** The CAD lint
+  (`WARN|FLOATING_SHELL`) reported three disconnected shells in the part:
+  - the rivet pattern created a sphere at the **origin** before positioning the
+    others, leaving a stray gold ball at the shield's back centre;
+  - the bottom spike was placed to *graze* the tip, so it never merged and read as
+    a detached blob.
+
+  The rivets now start at a real position and sit on the flat face plate where
+  they actually protrude (5.6 cm face, 6.4 cm overall), and the spike is embedded
+  3.5 cm into the tip. The assembly lint now reports **0 findings**.
+
+### Added
+
+- The README documents the lint as the check for this class of defect: a
+  watertight part can still be several shells, so `WT=ok` alone does not mean the
+  prop holds together.
+
 ## [0.23.0] - 2026-12-12
 
 ### Added

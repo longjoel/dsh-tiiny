@@ -1,6 +1,6 @@
 {
   "name": "dsh-tiiny",
-  "version": "0.23.0",
+  "version": "0.23.1",
   "description": "Manage a Tiiny Pocket device from DeepSeek Harness: status, models, image/3D/voice generation, and a Settings panel.",
   "type": "module",
   "main": "index.js",

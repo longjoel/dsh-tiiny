@@ -121,6 +121,28 @@ try {
 }
 assert('code is required for action=eval', missingCode)
 
+// --- the shipped example must actually hold together ----------------------
+// A watertight part can still be several shells: the fantasy shield once had a
+// rivet left at the origin and a spike that only grazed the tip, and WT=ok said
+// nothing about it. The assembly lint is the check that catches that.
+const examplePath = join(ROOT, 'examples/fantasy-sword-and-shield.sculta')
+if (existsSync(examplePath)) {
+  const example = readFileSync(examplePath, 'utf8')
+  const built = await cad.execute({ code: example, unit: 'cm' }, exec)
+  assert('example builds', /- sword:/.test(built) && /- shield:/.test(built), built.split('\n')[0])
+  // The scene persists across calls in one session, so count these two parts
+  // rather than the scene total.
+  const swordLine = built.split('\n').find((l) => l.startsWith('- sword:')) ?? ''
+  const shieldLine = built.split('\n').find((l) => l.startsWith('- shield:')) ?? ''
+  assert('sword is watertight', /WT=ok/.test(swordLine) && /NM=0/.test(swordLine), swordLine.slice(0, 120))
+  assert('shield is watertight', /WT=ok/.test(shieldLine) && /NM=0/.test(shieldLine), shieldLine.slice(0, 120))
+  const lint = await inspect.execute({ lint: true }, exec)
+  assert('example lint reports no findings', /0 findings/.test(lint), String(lint).split('\n')[0])
+  assert('example has no floating shells', !/FLOATING_SHELL/.test(lint), String(lint).slice(0, 160))
+} else {
+  assert('example file exists', false, examplePath)
+}
+
 rmSync(work, { recursive: true, force: true })
 if (failures > 0) {
   console.error(`\n${failures} CAD check(s) failed`)

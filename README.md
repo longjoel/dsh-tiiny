@@ -448,12 +448,13 @@ rim and a bottom spike. Source:
 ![Fantasy sword and shield, isometric render](docs/media/fantasy-props-hero.png)
 
 ```
-OK [840.89ms] parts=2 unit=cm
-- shield: V=2145 F=4294 WT=ok NM=0 B=0 g=4 vol=7257.596 size=[37.95,11.50,62.09]
+- shield: V=2582 F=5176 WT=ok NM=0 B=0 g=4 vol=7252.290 size=[37.95,10.00,58.66]
 - sword:  V=5097 F=10202 WT=ok NM=0 B=0 g=3 vol=1018.515 size=[27.15,10.84,100.50]
 ```
 
-Both are watertight (`WT=ok`) with no non-manifold edges (`NM=0`), exported as one
+Both are watertight (`WT=ok`) with no non-manifold edges (`NM=0`), and the
+assembly lint reports **0 findings** — every rivet, the boss ring and the bottom
+spike are fused to the shield body rather than orbiting it. Exported as one
 scene — [`fantasy-props.glb`](docs/media/fantasy-props.glb), two nodes, ten PBR
 materials, ready to drop into an engine.
 
