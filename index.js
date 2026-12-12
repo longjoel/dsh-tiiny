@@ -853,17 +853,29 @@ async function routeSeesImages(ctx, exec) {
 const IMAGE_MEDIA_EXTENSIONS = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' }
 
 /** Deliver a finished background image as a follow-up message the user sees. */
+/**
+ * Record a finished background image in the conversation.
+ *
+ * `inject` queues model-facing context for the next pre-step WITHOUT waking the
+ * driver. That is what a completion notice needs: the job registry already
+ * announces the result, so this rides along. `followup` would instead turn each
+ * image into "the sole ordinary message of its own turn", which queues a whole
+ * new agent turn per image — twelve renders left twelve turns stuck in the
+ * composer's queue, none of which ever needed to run.
+ */
 async function notifyBackgroundImage(ctx, exec, image, caption) {
   if (!image) return
   try {
     const agent = ctx.get('agents')?.get(exec.agent?.id)
     if (!agent) return
-    agent.followup({
+    const message = {
       id: randomUUID(),
       role: 'user',
       content: [{ type: 'text', text: caption }, { type: 'image', attachment: image }],
       source: { kind: 'user' },
-    })
+    }
+    if (typeof agent.inject === 'function') agent.inject(message)
+    else agent.followup(message)
   } catch { /* best effort */ }
 }
 
@@ -3315,6 +3327,8 @@ export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, 
 export const __jobTesting = { registerSpeechTools, startTiinyJob }
 
 /** Speech engine internals for tests: pure helpers plus the real device calls. */
+export const __inboxTesting = { notifyBackgroundImage }
+
 export const __speechTesting = {
   speechInstances, pickSpeechModel, resolveVoiceRequest, synthesize, saveVoice,
   readVoiceLibrary, findVoice, prepareReference, validateSpeechArgs, speechModes, nameSampleText,

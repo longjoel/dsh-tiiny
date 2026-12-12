@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.3] - 2026-12-12
+
+### Fixed
+
+- **Finished background images no longer pile up as queued turns.** The plugin
+  announced each completed background render with `agent.followup()`, whose
+  contract is "queue an ordinary follow-up turn and wake the driver — the item
+  becomes the sole ordinary message of its own turn". Twelve renders therefore
+  left twelve turns waiting in the composer, none of which had anything to do.
+  They are now delivered with `agent.inject()`, which logs the image at call time
+  and lets it enter the next step **without waking the driver or opening a turn**.
+- `package.json` referenced `test/cad.mjs`, which is not part of this repository,
+  so `npm run check` failed on a fresh clone. The script is gone and `check` runs
+  only tracked tests.
+
+### Added
+
+- `npm run inbox` asserts the delivery path with a stub agent: a finished
+  background image must inject context and must not call `followup`. Wired into
+  `npm run check`, so the regression cannot return silently.
+
 ## [0.21.2] - 2026-12-12
 
 ### Fixed
