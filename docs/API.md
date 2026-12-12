@@ -148,6 +148,14 @@ Measured on firmware 0.1.62, both rendering 5 s with audio:
 | `Lightricks/LTX-2.5-distilled` (22B) | 1344x768 | **480 s** | 46% | same |
 | `lightx2v/MiniMax-H3-Turbo` (33B) | 1344x768 | **3603 s** | 49% | ignores `width`/`height`, renders about 5 s regardless |
 
+**A start frame is the multipart field `input_reference`, and only works at
+1344x768.** `image` is rejected (`unexpected file field 'image'`). Conditioning on
+the 768x512 canvas fails after ~25 minutes with `ERR_KERNEL(11)` on the `hmm`
+submodel, while the identical request at 1344x768 completes in ~480 s. Duration is
+fixed at 5 s / 121 frames / 24 fps; other lengths fail with
+`LTX frame count is not declared for this canvas`. Details and measurements:
+[VIDEO-NOTES.md](VIDEO-NOTES.md).
+
 LTX is the practical choice — 7.5x faster at the same resolution, and it loads in
 11 s. The plugin therefore ranks it first: `tiiny_text_to_video` without a `model`
 selects LTX-2.5-distilled, loading it if needed, and defaults `width`/`height` to

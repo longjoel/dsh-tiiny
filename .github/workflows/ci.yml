@@ -34,6 +34,10 @@ jobs:
       # to fetch it; install it to exercise those checks.
       - name: CAD tools test
         run: npm run cad
+      # Video request guards: one declared canvas (5 s), and conditioning that
+      # kernel-faults on 768x512. Both refuse before queueing a job.
+      - name: Video request guards
+        run: npm run video
       # Request shapes only — no device in CI. Live firmware behaviour is
       # `npm run drift` on a machine with a Tiiny attached.
       - name: Request-shape drift check

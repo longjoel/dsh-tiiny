@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.24.0] - 2026-12-12
+
+### Fixed
+
+Two faults in `tiiny_text_to_video`, found by a project agent driving the API by
+hand and confirmed here against the device:
+
+- **The start frame was sent as `image`, which the device rejects** —
+  `unexpected file field 'image'`. The field is **`input_reference`**. This is what
+  makes per-shot consistency possible, and the tool could not do it at all. A
+  conditioned render now returns a clip that opens on the supplied frame.
+- **Conditioning kernel-faults on the 768x512 canvas.** The identical request
+  dies after ~25 minutes with `ERR_KERNEL(11)` on the `hmm` submodel, while
+  1344x768 finishes in ~480 s. The tool now forces 1344x768 when a start frame is
+  given, and refuses an explicit 768x512 rather than queuing a doomed job.
+
+### Added
+
+- **Durations other than 5 s are refused before queueing.** The device declares
+  one canvas per size (5 s, 121 frames, 24 fps); other lengths fail late with
+  `LTX frame count is not declared for this canvas`. The error explains that
+  pacing belongs to the edit.
+- [`docs/VIDEO-NOTES.md`](docs/VIDEO-NOTES.md) — the verified video contract,
+  including the conditioned-render matrix, the wrong-field-name trap, the retrieval
+  window, and why music generation has no route on this device.
+- `npm run video` covers both refusals and the model preference, with no device
+  attached, and runs in CI.
+
 ## [0.23.2] - 2026-12-12
 
 ### Fixed

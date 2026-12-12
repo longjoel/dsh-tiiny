@@ -1380,6 +1380,25 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
     modelLoaded = picked.loaded
     if (modelLoaded?.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
   }
+  // Verified on this firmware: the video canvases declare exactly one duration
+  // (5 s, 121 frames, 24 fps). Another length is accepted at submit and then
+  // fails the job with "LTX frame count is not declared for this canvas".
+  if (seconds !== null && Number(seconds) !== 5) {
+    throw new Error(`Only 5-second clips are supported: the device declares one canvas per size (5 s, 121 frames, 24 fps), `
+      + `and ${seconds} s fails with "LTX frame count is not declared for this canvas". `
+      + 'Get shorter shots from the edit — trim, crossfade and hold — not from the duration.')
+  }
+  // Conditioning on a start frame kernel-faults on the 768x512 canvas (ERR_KERNEL
+  // on the hmm submodel after ~25 minutes) but renders cleanly at 1344x768.
+  if (image && (width === null || height === null)) {
+    width = 1344
+    height = 768
+    notes.push('A start frame defaults to 1344x768: conditioning kernel-faults on the 768x512 canvas.')
+  }
+  if (image && width === 768 && height === 512) {
+    throw new Error('768x512 with a start frame fails after about 25 minutes with a kernel fault (ERR_KERNEL on the hmm submodel). '
+      + 'Use the 1344x768 canvas for conditioned renders; 768x512 is only reliable for text-only clips.')
+  }
   const sizeDefault = VIDEO_SIZE_DEFAULTS[chosen] ?? null
   if (sizeDefault && (width === null || height === null)) {
     width = width ?? sizeDefault.width
@@ -1398,7 +1417,9 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
   if (image) {
     // Extra fields are rejected by strict validators, so try with the image and
     // fall back to a text-only request that names the image in the prompt.
-    const form = multipartForm({ prompt, model: chosen, ...(width !== null ? { width: String(width), height: String(height) } : {}) }, [{ field: 'image', name: image.name ?? 'start.png', mediaType: image.mediaType ?? 'image/png', data: image.data }])
+    // The start frame must be the multipart file field `input_reference`; the
+    // device rejects `image` with "unexpected file field 'image'".
+    const form = multipartForm({ prompt, model: chosen, ...(width !== null ? { width: String(width), height: String(height), ...(seconds !== null ? { seconds: String(seconds) } : {}) } : {}) }, [{ field: 'input_reference', name: image.name ?? 'start.png', mediaType: image.mediaType ?? 'image/png', data: image.data }])
     try {
       created = await call(config, '/v1/videos', { method: 'POST', host: 'openai.api.tiiny', body: form.body, headers: { 'Content-Type': form.contentType }, signal, timeoutMs: 120000 })
     } catch (error) {
@@ -3329,6 +3350,8 @@ export const __jobTesting = { registerSpeechTools, startTiinyJob }
 /** Speech engine internals for tests: pure helpers plus the real device calls. */
 export const __inboxTesting = { notifyBackgroundImage }
 
+export const __videoTesting = { runTextToVideo, VIDEO_PREFERENCE, rankVideoModels }
+
 export const __speechTesting = {
   speechInstances, pickSpeechModel, resolveVoiceRequest, synthesize, saveVoice,
   readVoiceLibrary, findVoice, prepareReference, validateSpeechArgs, speechModes, nameSampleText,
@@ -4283,6 +4306,8 @@ export function apply(ctx, config = {}) {
         + 'Omit model to use it automatically (it is picked ahead of MiniMax-H3-Turbo, which took 3603 s for the same output). '
         + 'For LTX, width and height default to 768x512 when omitted. '
         + 'Prompt style decides quality: a terse prompt can produce an unrelated scene, so describe subject, framing, lighting and camera movement. '
+        + 'A start frame conditions the shot but only on the 1344x768 canvas — that size is forced when image_path is given, because 768x512 with a start frame dies on a kernel fault after ~25 minutes. '
+        + 'Duration is fixed: the device declares only 5-second canvases (121 frames at 24 fps), so get shorter shots from the edit. '
         + 'The finished file is served at /v1/videos/<id>/content for a limited time, so poll often.',
       parameters: params({
         prompt: { type: 'string', description: 'What happens in the shot, with camera and style cues.' },
@@ -4291,7 +4316,7 @@ export function apply(ctx, config = {}) {
         width: { type: 'integer', description: 'Frame width. Lightricks/LTX-2.5-distilled requires it; the tool defaults to 768 when omitted.' },
         height: { type: 'integer', description: 'Frame height. Defaults to 512 with width for LTX.' },
         fps: { type: 'integer', description: 'Output frame rate (LTX accepts 24).' },
-        image_path: { type: 'string', description: 'Optional start frame, relative to the working directory.' },
+        image_path: { type: 'string', description: 'Optional start frame, relative to the working directory, sent as the multipart field the device expects (input_reference). Forces 1344x768, the only canvas that renders conditioning.' },
         save_path: { type: 'string', description: 'Where to save the .mp4. Omit for tiiny-videos/.' },
         background: { type: 'boolean', description: 'Default true: return a job id at once and collect it with tiiny_jobs.' },
       }, ['prompt']),
