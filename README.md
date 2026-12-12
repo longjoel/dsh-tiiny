@@ -393,6 +393,53 @@ Every tool rasterizes a preview and appends it to the conversation as a logged
 image message, so you see the result inline; SVG/GIF/MP4 files remain in
 `tiiny-media/` (or `save_path`).
 
+## CAD: parametric parts on the host
+
+`tiiny_cad` models real solid parts without touching the device: no NPU, no
+queue, no model to load. It runs [Sculta](https://github.com/wrong-nebula/sculta),
+a small Rust/WASM polyhedral kernel, on the same machine as the plugin.
+
+Sculta is an **optional peer dependency**; without it the CAD tools say so and
+everything else still works:
+
+```sh
+npm install sculta-3d
+```
+
+A part is a short pipe script — primitives, semantic selectors and strict CSG
+booleans, with no vertex indices to get wrong:
+
+```js
+bracket = box(6, 4, 0.6)
+  | mat("brushed_steel", color=(0.62, 0.67, 0.72), metallic=0.9, roughness=0.3)
+  | cut(cyl(0.7, 1))
+  | cut(cyl(0.32, 1), at=[(-2.2,-1.3,0), (-2.2,1.3,0), (2.2,-1.3,0), (2.2,1.3,0)])
+```
+
+That is [`docs/media/cad-demo.png`](docs/media/cad-demo.png) — a mounting bracket
+with four bolt holes and a centre bore, modelled and exported to **GLB, STEP and
+PNG in about 100 ms**:
+
+```
+OK [102.24ms] parts=1
+- bracket: V=332 F=680 WT=ok NM=0 B=0 g=5 vol=12.715 size=[6.00,4.00,0.60]
+  tags: back(2) bottom(176) front(2) left(2) right(2) side(320) top(176)
+```
+
+![CAD demo — a bracket in front, right, top and isometric views](docs/media/cad-demo.png)
+
+| What | How |
+| --- | --- |
+| Export | `out: ['part.glb', 'part.step', 'part.stl', 'part.3mf', 'part.obj', 'part.svg', 'part.png']` — the extension picks the format |
+| Report | Every call returns volume, bounding box, watertight status and face tags |
+| Snapshots | `action: checkpoint \| undo \| rollback \| reset`, with labels |
+| Inspect | `tiiny_cad_inspect part="bracket"` for planes, bores, symmetry and wall thickness; `lint: true` for the craftsmanship check with an assembly contact graph; `topic` for the pipe language reference |
+
+The scene persists between calls in a conversation, so a model can refine one
+part across turns. `test/cad.mjs` covers registration, evaluation, exports,
+persistence, snapshots and the inspect reports — it skips cleanly where Sculta is
+not installed, which is why the CI step is optional.
+
 ## Image to 3D
 
 `tiiny_image_to_3d` drives the Hunyuan3D-2.1 staged task API on the model's

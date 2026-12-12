@@ -29,6 +29,11 @@ jobs:
       # turn: twelve renders once left twelve turns stuck in the composer.
       - name: Inbox delivery test
         run: npm run inbox
+      # CAD runs on the host through sculta-3d, an optional peer dependency. The
+      # test skips cleanly when it is not installed, so a runner is not required
+      # to fetch it; install it to exercise those checks.
+      - name: CAD tools test
+        run: npm run cad
       # Request shapes only — no device in CI. Live firmware behaviour is
       # `npm run drift` on a machine with a Tiiny attached.
       - name: Request-shape drift check

@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2026-12-12
+
+### Added
+
+- **The CAD tools are now part of the plugin rather than passengers in it.**
+  `tiiny_cad` and `tiiny_cad_inspect` model solid parts on the host with
+  Sculta-Pipe — no device, no NPU, no model to load — with GLB/STEP/STL/3MF/OBJ/
+  SVG/PNG export, transactional snapshots, geometric inspection, a craftsmanship
+  lint, and a watertight report on every call. A bracket with four bolt holes and
+  a centre bore models and exports in about 100 ms.
+- `test/cad.mjs` is now in the repository and in `npm run check` and CI. It covers
+  tool registration, evaluation, export paths, per-session persistence, snapshots
+  and the inspect reports, and **skips with a clear message** where Sculta is not
+  installed, which keeps the suite honest on a machine without it.
+- A `## CAD` section in the README with a reproducible example and a rendered
+  bracket ([`docs/media/cad-demo.png`](docs/media/cad-demo.png), plus `.glb` and
+  `.step`).
+
+### Notes
+
+- Sculta stays an **optional peer dependency**: without `npm install sculta-3d`
+  the CAD tools explain how to get it and everything else is unaffected.
+
 ## [0.21.3] - 2026-12-12
 
 ### Fixed
