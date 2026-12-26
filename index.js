@@ -730,7 +730,19 @@ async function ensureModelLoaded(config, model, unload = [], context = {}) {
   const session = context.exec?.agent?.id ?? null
   await noteConversation(config, context.exec)
   const conflict = await settle(deviceConflict(config, { model, meta, exec: context.exec, intent: context.intent, force: context.force === true }))
-  if (!conflict.ok && conflict.error) throw conflict.error
+  if (!conflict.ok && conflict.error) {
+    // Callers that can restore the model afterwards (image, 3D, video, music all
+    // do) prefer a deliberate swap over a refusal: suspend the conversation's
+    // model now, and let the existing restore bring it back when the work ends.
+    const conversation = conflict.error.conflict?.conversation ?? []
+    if (context.allowSwap && conversation.length > 0) {
+      for (const id of conversation) {
+        await api(config, `/api/v1/models/${encodeURIComponent(id)}/stop`, { method: 'POST' })
+        releaseModels({ session, models: [id] })
+      }
+      context.onSuspend?.(conversation)
+    } else throw conflict.error
+  }
 
   for (const id of unload) {
     if (id === model) continue
@@ -948,6 +960,62 @@ async function noteConversation(config, exec) {
   if (!ids.includes(model)) return
   claimModels({ session: exec.agent.id, models: [model], intent: 'conversation' })
   } catch { /* advisory: never fail a turn over bookkeeping */ }
+}
+
+/**
+ * Awareness: if the conversation's model has been evicted and the device is
+ * otherwise idle, put it back before doing anything else.
+ *
+ * A text model can vanish for reasons this plugin never sees — another session,
+ * a device reset, a job that swapped it out — and an agent whose own model is
+ * gone cannot reply at all. This costs one cheap status read per tool call and
+ * only acts when nothing else is loaded, so it can never displace anyone.
+ */
+async function keepConversationModel(config, exec) {
+  try {
+    const model = conversationModel(exec)
+    if (!model || !exec?.agent) return null
+    const state = await deviceModelState(config)
+    if (state.runningIds.includes(model)) {
+      claimModels({ session: exec.agent.id, models: [model], intent: 'conversation' })
+      return null
+    }
+    // Something else holds the device: not ours to rearrange here.
+    if (state.runningIds.length > 0) return null
+    const loaded = await ensureModelLoaded(config, model, [], { exec, intent: 'conversation' })
+    if (loaded.state !== 'ready') return null
+    return `${model} was not loaded, so it was loaded again for this conversation before continuing.`
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Wrap a tool so every call starts by checking the conversation's model is still
+ * there. Registered tools are the only moment the plugin is consulted, so this is
+ * where awareness of an evicted text model has to live.
+ */
+/** Register a tool through the conversation keeper. */
+function registerGuarded(registry, config, tool) {
+  return registry.register(withConversationKeeper(tool, config))
+}
+
+function withConversationKeeper(tool, config) {
+  const execute = tool.execute
+  if (typeof execute !== 'function') return tool
+  return {
+    ...tool,
+    async execute(args, exec) {
+      const note = await keepConversationModel(config, exec)
+      const result = await execute.call(this, args, exec)
+      // Surface the repair on whatever the tool returned, without changing its shape.
+      if (note && result && typeof result === 'object' && !Buffer.isBuffer(result)) {
+        if (Array.isArray(result.notes)) result.notes = [note, ...result.notes]
+        else if (typeof result.text === 'string') result.text = `${note}\n${result.text}`
+      }
+      return result
+    },
+  }
 }
 
 /** Is the model running this conversation currently loaded on the device? */
@@ -1708,7 +1776,7 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
   let chosen = model
   let modelLoaded = null
   if (!chosen) {
-    const picked = await pickVideoModel(config, signal, exec, force)
+    const picked = await pickVideoModel(config, signal, exec, force, (ids) => notes.push(`Suspended ${ids.join(', ')} — the model running this conversation — to make room; it is restored when the render finishes.`))
     chosen = picked.model
     modelLoaded = picked.loaded
     if (modelLoaded?.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
@@ -1810,7 +1878,7 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
  * else the fastest installed one (loading it), ranked by VIDEO_PREFERENCE rather
  * than by whatever the device happens to list first.
  */
-async function pickVideoModel(config, signal, exec = null, force = false) {
+async function pickVideoModel(config, signal, exec = null, force = false, onSuspend = null) {
   const installed = (await api(config, '/api/v1/models/'))?.data ?? []
   const video = installed.filter((m) => m.type === 'Text-to-Video' || (m.capabilities ?? []).includes('Video') || (m.capabilities ?? []).includes('video'))
   if (video.length === 0) {
@@ -1821,7 +1889,10 @@ async function pickVideoModel(config, signal, exec = null, force = false) {
   const running = ranked.find((m) => state.runningIds.includes(m.model_id))
   if (running) return { model: running.model_id, loaded: null }
   const target = ranked[0]
-  const loaded = await ensureModelLoaded(config, target.model_id, [], { exec, intent: 'video', force })
+  const loaded = await ensureModelLoaded(config, target.model_id, [], {
+    exec, intent: 'video', force, allowSwap: true,
+    onSuspend: (ids) => onSuspend?.(ids),
+  })
   if (loaded.state !== 'ready') throw new Error(`Could not load ${target.model_id}: ${loaded.error ?? 'unknown error'}`)
   return { model: target.model_id, loaded }
 }
@@ -1898,7 +1969,7 @@ async function musicInstance(config, model, signal, exec = null, force = false) 
   const state = await deviceModelState(config)
   const wanted = model ? music.find((m) => m.model_id === model) : (music.find((m) => state.runningIds.includes(m.model_id)) ?? music[0])
   if (!wanted) throw new Error(`${model} is not an installed music model. Installed: ${music.map((m) => m.model_id).join(', ')}.`)
-  const loaded = await ensureModelLoaded(config, wanted.model_id, [], { exec, intent: 'music', force })
+  const loaded = await ensureModelLoaded(config, wanted.model_id, [], { exec, intent: 'music', force, allowSwap: true })
   if (loaded.state !== 'ready') throw new Error(`Could not load ${wanted.model_id}: ${loaded.error ?? 'unknown error'}`)
   const after = await deviceModelState(config)
   const instance = after.instances.find((i) => i.model_id === wanted.model_id && i.status === 'running')
@@ -3720,7 +3791,7 @@ async function conversationVoiceLibrary(child, exec, config) {
  * prepareSpeechDevice for the one place a load (and so an eviction) can happen.
  */
 function registerSpeechTools(child, config) {
-  child.tools.register({
+  registerGuarded(child.tools, config, {
     name: 'tiiny_speech',
     timeoutMs: 300000,
     description: 'Speak text on the Tiiny. One tool for every kind of voice; choose it by which argument you give:\n'
@@ -3755,7 +3826,7 @@ function registerSpeechTools(child, config) {
     },
   })
 
-  child.tools.register(textTool({
+  registerGuarded(child.tools, config, textTool({
     name: 'tiiny_speech_voices',
     description: 'List what this Tiiny can speak with: the running speech models and their voice-control modes (design, clone, custom_voice), each model\'s preset/speaker names and languages, and the saved voice library. '
       + 'Use it before choosing a preset or to see which saved voices exist.',
@@ -4082,7 +4153,7 @@ function writeCadExport(session, target, { part, size, view, scene }) {
 }
 
 export function apply(ctx, config = {}) {
-  ctx.tools.register(textTool({
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_activity',
     description: 'Show what the Tiiny is doing right now and who is doing it: running models with their in-flight request counts, models loading, '
       + 'in-flight video jobs, and the leases other agent sessions hold on the device. '
@@ -4145,7 +4216,7 @@ export function apply(ctx, config = {}) {
     },
   }))
 
-  ctx.tools.register(textTool({
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_status',
     description: 'Show the Tiiny Pocket device status: NPU utilization, loaded models, CPU/RAM, and hardware device health. '
       + 'Also returns those numbers as fields, so a caller can branch on free NPU without parsing the text.',
@@ -4173,7 +4244,7 @@ export function apply(ctx, config = {}) {
     },
   }))
 
-  ctx.tools.register(textTool({
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_models',
     description: 'List Tiiny models. view=installed (default) lists downloaded models, store lists the online catalogue, running lists loaded instances.',
     parameters: params({
@@ -4192,7 +4263,7 @@ export function apply(ctx, config = {}) {
     },
   }))
 
-  ctx.tools.register(textTool({
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_load',
     timeoutMs: 1800000,
     description: 'Load a downloaded Tiiny model into NPU memory. Loading runs asynchronously; use tiiny_status to watch progress.',
@@ -4206,7 +4277,7 @@ export function apply(ctx, config = {}) {
     },
   }))
 
-  ctx.tools.register(textTool({
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_unload',
     description: 'Unload a running Tiiny model by id, or pass model="all" to unload every loaded model.',
     parameters: params({ model: { type: 'string', description: 'Model id to unload, or "all".' } }, ['model']),
@@ -4228,7 +4299,7 @@ export function apply(ctx, config = {}) {
     },
   }))
 
-  ctx.tools.register(textTool({
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_wifi',
     description: 'Inspect or toggle Tiiny Wi-Fi. action=status|on|off|disconnect. Joining a new network must be done interactively with `tiiny wifi connect` in a terminal.',
     parameters: params({
@@ -4243,7 +4314,7 @@ export function apply(ctx, config = {}) {
     },
   }))
 
-  ctx.tools.register(textTool({
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_jobs',
     description: 'List this conversation\'s Tiiny background jobs with live progress, ETA, status and saved paths. '
       + 'Pass job_id for one job; the id a speech or image tool returned is the harness job id, so job_output/job_kill accept it too. '
@@ -4329,7 +4400,7 @@ export function apply(ctx, config = {}) {
     return session
   }
 
-  ctx.tools.register(textTool({
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_cad',
     description: 'Model a 3D part locally with Sculta-Pipe; no device and no GPU involved. '
       + 'code is a Sculta-Pipe script such as "part = box(4, 2, 0.4) | cut(cyl(0.5, 1))"; the scene persists between calls in this conversation. '
@@ -4374,7 +4445,7 @@ export function apply(ctx, config = {}) {
     },
   }))
 
-  ctx.tools.register(textTool({
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_cad_inspect',
     description: 'Inspect the local Sculta CAD scene: geometric facts for one part (planes, bores, symmetry, wall thickness), '
       + 'the craftsmanship lint with its assembly contact graph, the scene invariants, or a Sculta-Pipe language reference. '
@@ -4409,7 +4480,7 @@ export function apply(ctx, config = {}) {
   // Image tools: need the attachment store and the session working directory.
   // -------------------------------------------------------------------------
   ctx.inject(['attachments', 'workingDirectory'], (child) => {
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'tiiny_image_generate',
       timeoutMs: 900000,
       description: 'Generate an image on the Tiiny Pocket NPU (for example with Z-Image-Turbo or Qwen-Image). '
@@ -4466,7 +4537,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'tiiny_image_edit',
       timeoutMs: 900000,
       description: 'Modify an existing image on the Tiiny Pocket NPU using an edit-capable image model (for example Qwen-Image-2.1). '
@@ -4528,7 +4599,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'tiiny_image_to_3d',
       timeoutMs: 2700000,
       description: 'Turn an image into a textured 3D mesh (GLB) on the Tiiny Pocket using Hunyuan3D-2.1. '
@@ -4645,7 +4716,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'tiiny_text_to_3d',
       timeoutMs: 2700000,
       description: 'Turn a text prompt into a textured 3D mesh (GLB). This device has no text-to-3D model, so the prompt is first rendered '
@@ -4713,7 +4784,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'tiiny_text_to_video',
       timeoutMs: 4 * 60 * 60 * 1000,
       description: 'Generate a short video from a text prompt on the Tiiny, then save the .mp4. '
@@ -4794,7 +4865,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'tiiny_music',
       timeoutMs: 1800000,
       description: 'Generate music or a song on a running music model (for example m-a-p/YuE2-3B). '
@@ -4904,7 +4975,7 @@ export function apply(ctx, config = {}) {
       return [{ data: readFileSync(png), mediaType: 'image/png', name: 'preview.png' }]
     }
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'media_trace',
       description: 'Trace a raster image into a clean SVG vector (color via vtracer, monochrome line art via potrace). '
         + 'Saves the .svg and shows a rasterized preview inline. Good first step for logos, icons, and line art before animating.',
@@ -4967,7 +5038,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'media_svg_render',
       description: 'Rasterize an SVG (inline SVG text or a file) to PNG at a chosen width. '
         + 'Use it to preview SVG you authored, or to turn SVG into raster keys for animation and video.',
@@ -5005,7 +5076,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'media_svg_animate',
       description: 'Animate an SVG: per-element keyframe tracks (translate x/y, rotate degrees, scale, opacity) plus stroke draw-on, '
         + 'with easing and looping. Produces a standards-based animated .svg (SMIL) for the web AND a rendered GIF/MP4 preview shown inline. '
@@ -5099,7 +5170,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'media_keyframes',
       description: 'Assemble a keyframe sequence (images or SVGs, e.g. drawn keys or image-model generations) into an animated GIF/MP4 '
         + 'with per-key hold times and crossfade tweening. Optionally also emits a sprite sheet. Shows a preview inline.',
@@ -5180,7 +5251,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    child.tools.register({
+    registerGuarded(child.tools, config, {
       name: 'media_assemble',
       description: 'Build a video timeline from clips and stills: per-clip duration, Ken Burns drift on images, crossfades, '
         + 'optional audio track and subtitle burn-in. Returns the MP4 path and duration with an inline preview frame. '

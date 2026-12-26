@@ -95,13 +95,30 @@ A load attempted while a conversation is running also keeps a **12% NPU margin**
 so the plugin refuses slightly early rather than winning the arithmetic and losing
 the model.
 
+### Awareness: the text model is reloaded if it goes missing
+
+A model can be evicted by something this plugin never sees — another session, a
+device reset, a job that swapped it out. An agent whose own model is gone cannot
+reply at all, so **every tool call now starts by checking**: if the conversation's
+model is not loaded and the device is otherwise idle, it is loaded again before
+the tool does anything else, and the result says so.
+
+```
+orcarouter/Qwen4-35B-A3B-Uncensored was not loaded, so it was loaded again for
+this conversation before continuing.
+```
+
+It only acts when nothing else is loaded, so it can never displace anyone, and it
+costs one cheap status read per call.
+
 ### Suspend, run, resume
 
 Offline there is one NPU, so some pairs simply cannot coexist: a 48% chat model and
 a 63% image model do not fit together. Rather than let the device evict the chat
 model and never bring it back, the plugin performs the swap itself:
 
-1. **suspend** — stop the chat model deliberately, and say so;
+1. **suspend** — stop the chat model deliberately, and say so (image, 3D, video and
+   music all do this rather than refusing);
 2. **run** — load the image model and generate;
 3. **resume** — unload the image model if room is needed, reload the chat model,
    and verify it is actually running before the tool returns.

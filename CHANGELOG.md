@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.0] - 2026-12-26
+
+### Added
+
+- **Awareness of the text model.** Every tool call now begins by checking that the
+  conversation's model is still loaded. If it is gone and the device is otherwise
+  idle — evicted by another session, a reset, or a job that swapped it out — it is
+  loaded again before the call proceeds, and the result says so. It acts only when
+  nothing else is loaded, so it can never displace anyone.
+- **Video, 3D and music now suspend and resume the conversation's model** instead
+  of refusing when a render needs the whole NPU. The suspension is reported, and
+  the existing restore brings the model back when the work ends.
+
+### Verified on hardware
+
+- Text model unloaded to idle the device, then any tool call: `Qwen4` was reloaded
+  and the result carried *"…was not loaded, so it was loaded again for this
+  conversation before continuing."*
+- Image generation with the chat model running: suspend → 63% model generated in
+  144 s → chat restored, device returned to its prior state.
+
 ## [0.27.0] - 2026-12-26
 
 ### Added
