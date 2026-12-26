@@ -1,0 +1,99 @@
+# Sharing one Tiiny between agent sessions
+
+Several DSH workspaces can drive the same device. It has one NPU, one 3D service
+that runs a single task at a time, and — on a video pass — needs nearly all of it.
+Without coordination an agent that only checks `npu_available` will happily evict
+a model another project is mid-render on. That happened here; this is the fix.
+
+## What the device tells us, and what it cannot
+
+The device reports state well:
+
+```
+Lightricks/LTX-2.5-distilled   port 9083   active_request_count=1
+```
+
+`active_request_count > 0` is ground truth that **someone** is computing — even
+if that someone is not using this plugin. What it can never say is **who**. There
+is no session, workspace or user in the device's model of the world.
+
+Attribution therefore lives in the plugin.
+
+## Leases
+
+Every call that loads a model writes a lease:
+
+```
+~/.dsh/storages/tiiny-device/leases/<session>.json
+```
+
+```json
+{
+  "session": "…", "workspace": "/work/jungle-perils", "updatedAt": 1798308640000,
+  "holds": [{
+    "model": "Lightricks/LTX-2.5-distilled",
+    "intent": "video: shot 12 of 20",
+    "since": 1798308000000, "heartbeatAt": 1798308640000, "expiresAt": 1798309240000
+  }]
+}
+```
+
+- **One file per session**, so two sessions writing at once never clobber each
+  other — no shared lock, no lost updates.
+- Written atomically (temp file + rename): a reader never sees a torn lease.
+- **Heartbeat** on every load/ensure call; expires after 10 minutes of silence, so
+  a crashed session cannot hold the device hostage.
+- Released on `tiiny_unload`, and when a session unloads everything.
+
+## The guard
+
+Before a load that would **not fit** in free NPU — that is, one that will displace
+something — the plugin refuses if either:
+
+1. a running model reports `active_request_count > 0` (someone is computing), or
+2. another session holds a live lease.
+
+```
+The Tiiny is in use: LTX-2.5-distilled has 1 request(s) in flight.
+Loading Big-Model/Needs-Almost-Everything needs 90% NPU and only 54% is free,
+so it would displace them. Wait, or retry with force: true to take the device anyway.
+```
+
+A load that **fits** is never blocked — there is nothing to displace, so there is
+nothing to negotiate.
+
+`force: true` on `tiiny_image_generate`, `tiiny_image_edit`, `tiiny_image_to_3d`,
+`tiiny_text_to_video` and `tiiny_music` overrides the guard deliberately.
+
+## Looking before you leap
+
+`tiiny_activity` answers "what is the device doing, and who is doing it":
+
+```
+The Tiiny is WORKING: LTX-2.5-distilled (1 request(s)).
+NPU free: 54%
+
+Loaded:
+- Lightricks/LTX-2.5-distilled · port 9083 · 1 request(s) in flight
+
+Jobs in flight:
+- video_6149… Lightricks/LTX-2.5-distilled in_progress 80%
+- video_35d4… Lightricks/LTX-2.5-distilled queued 0%
+
+Other sessions hold:
+- /work/jungle-perils: LTX-2.5-distilled (video: shot 12 of 20) 3m ago
+```
+
+Call it before a long render pass, the same way you would check a build queue.
+
+## Honest limits
+
+- **Leases are advisory.** They bind sessions using this plugin. A tool calling
+  the API directly will neither see nor respect them — `active_request_count`
+  remains the only signal that covers everyone, and it carries no identity.
+- Sessions sharing a `HOME` share leases; two DSH instances with different home
+  directories do not see each other's files.
+- A hard kill leaves a lease until its TTL expires; the guard treats it as live
+  for up to ten minutes.
+- The guard reasons about **capacity**, not intent: it fires when a load would
+  displace something, not on every call.

@@ -38,6 +38,10 @@ jobs:
       # kernel-faults on 768x512. Both refuse before queueing a job.
       - name: Video request guards
         run: npm run video
+      # Device leases: attribution for a shared device, and the guard that
+      # refuses a load which would displace another session mid-render.
+      - name: Device lease and guard
+        run: npm run lease
       # Request shapes only — no device in CI. Live firmware behaviour is
       # `npm run drift` on a machine with a Tiiny attached.
       - name: Request-shape drift check

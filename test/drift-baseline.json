@@ -1,8 +1,8 @@
 {
-  "firmware": "0.1.62",
-  "firmwareVersion": "v1.1.3.9-20261123.181725",
-  "verifiedOn": "2026-12-11",
-  "note": "What this plugin was verified against. `npm run drift` re-checks each entry against a live device; a mismatch means the firmware changed behaviour, not that this plugin is guaranteed broken. Each claim links the layer it belongs to in docs/API.md.",
+  "firmware": "0.1.64",
+  "firmwareVersion": "v1.1.3.12-20261215.154956-TEMP",
+  "verifiedOn": "2026-12-26",
+  "note": "What this plugin was verified against. `npm run drift` re-checks each entry against a live device; a mismatch means the firmware changed behaviour, not that this plugin is guaranteed broken. Each claim links the layer it belongs to in docs/API.md. 0.1.64 re-verified 2026-12-26: all 7 claims still hold. Known new behaviour on 0.1.64: /v1/music and /v1/music/generations now exist (they were 404 Not Found on 0.1.62) but report \"no model serving music\" even with a music model loaded \u2014 see docs/VIDEO-NOTES.md.",
   "claims": [
     {
       "id": "management-unreachable",

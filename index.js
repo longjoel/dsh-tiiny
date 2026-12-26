@@ -9,7 +9,7 @@
  * @module dsh-tiiny
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
@@ -25,6 +25,121 @@ export const name = 'tiiny'
 export const inject = ['tools', 'credentials']
 
 const TIINY_CONFIG = join(homedir(), '.local', 'tiiny', 'config.json')
+// ---------------------------------------------------------------------------
+// Device leases: who is using the Tiiny right now
+// ---------------------------------------------------------------------------
+//
+// The device is shared. It reports running models and `active_request_count`,
+// which proves *someone* is computing, but it has no idea which session asked.
+// Several DSH workspaces drive one NPU, so an agent that only looks at
+// `npu_available` will happily evict a model another project is mid-render on —
+// which is exactly what happened before this existed.
+//
+// Leases are advisory attribution: one file per session under a shared
+// directory, refreshed as a heartbeat and expiring on its own, so a crashed
+// session cannot hold the device hostage. They bind only agents using this
+// plugin; `active_request_count` stays the ground truth for everyone else.
+
+const LEASES_DIR = process.env.TIINY_LEASES_DIR ?? join(homedir(), '.dsh', 'storages', 'tiiny-device', 'leases')
+const LEASE_TTL_MS = 10 * 60 * 1000
+
+function leaseDir() {
+  const dir = LEASES_DIR
+  try { mkdirSync(dir, { recursive: true }) } catch { /* read-only profile: leases degrade to nothing */ }
+  return dir
+}
+
+/** A filesystem-safe name for a session, so each session owns exactly one file. */
+function leaseKey(session) {
+  return String(session ?? 'unknown').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'unknown'
+}
+
+function leasePath(session) {
+  return join(leaseDir(), `${leaseKey(session)}.json`)
+}
+
+/** Every lease on disk, including expired ones (the caller decides). */
+function readLeaseRecords() {
+  const dir = leaseDir()
+  let names = []
+  try { names = readdirSync(dir).filter((n) => n.endsWith('.json')) } catch { return [] }
+  const out = []
+  for (const name of names) {
+    try {
+      const record = JSON.parse(readFileSync(join(dir, name), 'utf8'))
+      if (record && typeof record.session === 'string') out.push(record)
+    } catch { /* a half-written or foreign file is not a lease */ }
+  }
+  return out
+}
+
+/** Leases that have not expired yet. */
+function liveLeases(now = Date.now()) {
+  return readLeaseRecords()
+    .filter((record) => Array.isArray(record.holds))
+    .map((record) => ({ ...record, holds: record.holds.filter((hold) => (hold.expiresAt ?? 0) > now) }))
+    .filter((record) => record.holds.length > 0)
+}
+
+/**
+ * Record that this session holds `models`, refreshing the heartbeat on any it
+ * already held. Written atomically: a reader never sees a torn file.
+ */
+function claimModels({ session, workspace = null, models = [], intent = null, now = Date.now() }) {
+  if (!session || models.length === 0) return null
+  const path = leasePath(session)
+  let record = { session, workspace, holds: [] }
+  try {
+    const existing = JSON.parse(readFileSync(path, 'utf8'))
+    if (existing && existing.session === session) record = { ...existing, holds: Array.isArray(existing.holds) ? existing.holds : [] }
+  } catch { /* first claim for this session */ }
+  record.workspace = workspace ?? record.workspace ?? null
+  record.updatedAt = now
+  for (const model of models) {
+    const held = record.holds.find((hold) => hold.model === model)
+    const entry = { model, intent: intent ?? held?.intent ?? null, since: held?.since ?? now, heartbeatAt: now, expiresAt: now + LEASE_TTL_MS }
+    if (held) Object.assign(held, entry)
+    else record.holds.push(entry)
+  }
+  const tmp = `${path}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify(record, null, 2))
+  renameSync(tmp, path)
+  return record
+}
+
+/** Drop one model, or every model, from this session's lease. */
+function releaseModels({ session, models = null }) {
+  if (!session) return
+  const path = leasePath(session)
+  let record
+  try { record = JSON.parse(readFileSync(path, 'utf8')) } catch { return }
+  if (!record || record.session !== session) return
+  if (models === null) { rmSync(path, { force: true }); return }
+  record.holds = (record.holds ?? []).filter((hold) => !models.includes(hold.model))
+  if (record.holds.length === 0) rmSync(path, { force: true })
+  else {
+    const tmp = `${path}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(record, null, 2))
+    renameSync(tmp, path)
+  }
+}
+
+/** Live leases held by sessions other than `session`. */
+function foreignLeases(session, now = Date.now()) {
+  return liveLeases(now).filter((record) => record.session !== session)
+}
+
+/** Describe the other sessions holding the device, for an error or a status line. */
+function describeHolders(records, now = Date.now()) {
+  return records.map((record) => {
+    const held = record.holds.map((hold) => {
+      const age = Math.max(0, Math.round((now - (hold.heartbeatAt ?? hold.since ?? now)) / 1000))
+      return `${hold.model.split('/').pop()}${hold.intent ? ` (${hold.intent})` : ''} ${age < 60 ? `${age}s` : `${Math.round(age / 60)}m`} ago`
+    })
+    return `${record.workspace ?? record.session}: ${held.join(', ')}`
+  })
+}
+
 const TIINY_BIN = join(homedir(), '.local', 'tiiny', 'bin', 'tiiny')
 /** This package's version, reported by /summary so a stale tab can notice it. */
 const PLUGIN_VERSION = (() => {
@@ -521,13 +636,66 @@ async function waitForModelRunning(config, model, timeoutMs = 120000) {
  * Optionally unload the given models first to free NPU room. Returns either
  * `ready`, or `needs-room` with the loaded models the user can unload.
  */
-async function ensureModelLoaded(config, model, unload = []) {
+/**
+ * Refuse to displace another session's work.
+ *
+ * Called before a load that will not fit in free NPU. Two independent signals:
+ *   - the device's own `active_request_count`, which proves someone is computing
+ *     even if they are not using this plugin;
+ *   - live leases from other sessions, which say who, with what intent.
+ * `force: true` overrides, because sometimes you do need the device.
+ */
+function conflictVerdict({ model = null, free, needed, computing = [], holders = [], force = false, now = Date.now() }) {
+  if (force) return null
+  // It fits: nothing is displaced, so nobody's work is at risk.
+  if (!(needed > free)) return null
+  const busy = computing.filter((m) => Number(m.requests ?? 0) > 0 && m.model !== model)
+  if (busy.length === 0 && holders.length === 0) return null
+  const parts = []
+  if (busy.length > 0) parts.push(busy.map((m) => `${String(m.model).split('/').pop()} has ${m.requests} request(s) in flight`).join('; '))
+  if (holders.length > 0) parts.push(`held by ${describeHolders(holders, now).join(' | ')}`)
+  const message = `The Tiiny is in use: ${parts.join(', ')}. `
+    + `Loading ${model ?? 'that model'} needs ${needed}% NPU and only ${free}% is free, so it would displace them. `
+    + 'Wait, or retry with force: true to take the device anyway.'
+  return { message, conflict: { free, needed, computing: busy, holders } }
+}
+
+async function deviceConflict(config, { model, meta, exec, intent = null, force = false }) {
+  if (force) return null
+  const npu = await settle(api(config, '/api/v1/models/npu/status'))
+  const free = npu.ok ? Number(npu.value?.npu_available ?? 100) : 100
+  const needed = Number(meta?.npu_usage ?? 0)
+  if (!(needed > free)) return null
+  const running = await settle(api(config, '/api/v1/models/running'))
+  const instances = running.ok ? running.value?.instances?.running ?? [] : []
+  const verdict = conflictVerdict({
+    model,
+    free,
+    needed,
+    computing: instances.map((m) => ({ model: m.model_id, requests: Number(m.active_request_count ?? 0) })),
+    holders: foreignLeases(exec?.agent?.id ?? null),
+  })
+  if (!verdict) return null
+  const error = new Error(verdict.message)
+  error.code = 'DEVICE_BUSY'
+  error.conflict = verdict.conflict
+  return error
+}
+
+async function ensureModelLoaded(config, model, unload = [], context = {}) {
   if (!model) throw new Error('model is required')
   const installed = (await api(config, '/api/v1/models/'))?.data ?? []
   const meta = installed.find((m) => m.model_id === model || m.fullname === model)
   if (!meta) {
     return { state: 'error', model, error: `${model} is not downloaded on the device. Download it from Settings → Tiiny first.` }
   }
+
+  // Attribution and the shared-device guard. The guard throws when this load
+  // would displace work another session is doing; a lease is written once the
+  // model is actually up, so other agents can see who holds it.
+  const session = context.exec?.agent?.id ?? null
+  const conflict = await settle(deviceConflict(config, { model, meta, exec: context.exec, intent: context.intent, force: context.force === true }))
+  if (!conflict.ok && conflict.error) throw conflict.error
 
   for (const id of unload) {
     if (id === model) continue
@@ -544,6 +712,7 @@ async function ensureModelLoaded(config, model, unload = []) {
 
   const before = await deviceModelState(config)
   if (before.runningIds.includes(model) && instanceOf(before, model)?.status === 'running') {
+    claimModels({ session, workspace: context.workspace ?? null, models: [model], intent: context.intent ?? null })
     return {
       state: 'ready',
       model,
@@ -567,6 +736,7 @@ async function ensureModelLoaded(config, model, unload = []) {
 
   if (waited.ok) {
     const evicted = before.runningIds.filter((id) => id !== model && !waited.state.runningIds.includes(id))
+    claimModels({ session, workspace: context.workspace ?? null, models: [model], intent: context.intent ?? null })
     return {
       state: 'ready',
       model,
@@ -745,7 +915,7 @@ function imageBytesFromResponse(body) {
  * same ensure flow the UI uses, and call the device's OpenAI-compatible images
  * API. In auto mode a failing model falls through to the next candidate.
  */
-async function runImageOperation(config, { edit = false, model = null, signal, makeBody, exec, editFile, onProgress }) {
+async function runImageOperation(config, { edit = false, model = null, signal, makeBody, exec, editFile, onProgress, force = false }) {
   let candidates
   if (model) {
     const installed = (await api(config, '/api/v1/models/'))?.data ?? []
@@ -768,7 +938,7 @@ async function runImageOperation(config, { edit = false, model = null, signal, m
   for (const meta of candidates) {
     if (signal?.aborted) throw new Error('aborted')
     onProgress?.({ line: `preparing ${meta.display_name ?? meta.model_id}` })
-    const loaded = await ensureModelLoaded(config, meta.model_id)
+    const loaded = await ensureModelLoaded(config, meta.model_id, [], { exec, intent: 'image', force })
     if (loaded.state !== 'ready') {
       const room = (loaded.running ?? []).map((r) => `${r.display_name} (${r.npu_usage ?? '?'}% NPU)`).join(', ')
       failures.push(`${meta.model_id}: ${loaded.error ?? 'could not be loaded'}${room ? ` — loaded models: ${room}` : ''}`)
@@ -1000,13 +1170,13 @@ function renderImageResult(value) {
 const HUNYUAN_STAGE_TIMEOUT_MS = 20 * 60 * 1000
 
 /** The running instance port of the device's image-to-3D model, loading it if needed. */
-async function hunyuanInstance(config, signal) {
+async function hunyuanInstance(config, signal, exec = null, force = false) {
   const installed = (await api(config, '/api/v1/models/'))?.data ?? []
   const candidates = installed.filter((m) => m.type === 'Image-to-3D')
   if (candidates.length === 0) throw new Error('No image-to-3D model is downloaded on the device. Install Tencent/Hunyuan3d-2.1 from Settings → Tiiny.')
   const state = await deviceModelState(config)
   const meta = candidates.find((m) => state.runningIds.includes(m.model_id)) ?? candidates[0]
-  const loaded = await ensureModelLoaded(config, meta.model_id)
+  const loaded = await ensureModelLoaded(config, meta.model_id, [], { exec, intent: 'image' })
   if (loaded.state !== 'ready') throw new Error(`Could not load ${meta.model_id}: ${loaded.error ?? 'unknown error'}`)
   const after = await deviceModelState(config)
   const instance = after.instances.find((i) => i.model_id === meta.model_id && i.status === 'running')
@@ -1273,8 +1443,8 @@ function pickArtifact(artifacts, type) {
  * Run the full image-to-3D pipeline: shape → texture → export, and download the
  * painted GLB. Returns the mesh bytes plus per-stage task ids for provenance.
  */
-async function runImageTo3D(config, { image, mediaType, name, quality, signal, onProgress, preprocess = true }) {
-  const { model, port, evicted } = await hunyuanInstance(config, signal)
+async function runImageTo3D(config, { image, mediaType, name, quality, signal, onProgress, preprocess = true, exec = null, force = false }) {
+  const { model, port, evicted } = await hunyuanInstance(config, signal, exec, force)
   const notes = []
   if (evicted.length) notes.push(`The device unloaded ${evicted.join(', ')} to make room for ${model}.`)
   const stageParams = quality ? { inference_quality: quality, asset_quality: quality } : {}
@@ -1367,7 +1537,7 @@ function rankVideoModels(models) {
   return [...models].sort((a, b) => rank(a.model_id) - rank(b.model_id))
 }
 
-async function runTextToVideo(config, { prompt, model = null, image = null, signal, onProgress, seconds = null, width = null, height = null, fps = null }) {
+async function runTextToVideo(config, { prompt, model = null, image = null, signal, onProgress, seconds = null, width = null, height = null, fps = null, exec = null, force = false }) {
   // Reject impossible requests before touching the device: the canvases declare
   // exactly one duration (5 s, 121 frames, 24 fps), and another length is accepted
   // at submit only to fail later with "LTX frame count is not declared".
@@ -1383,7 +1553,7 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
   let chosen = model
   let modelLoaded = null
   if (!chosen) {
-    const picked = await pickVideoModel(config, signal)
+    const picked = await pickVideoModel(config, signal, exec, force)
     chosen = picked.model
     modelLoaded = picked.loaded
     if (modelLoaded?.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
@@ -1485,7 +1655,7 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
  * else the fastest installed one (loading it), ranked by VIDEO_PREFERENCE rather
  * than by whatever the device happens to list first.
  */
-async function pickVideoModel(config, signal) {
+async function pickVideoModel(config, signal, exec = null, force = false) {
   const installed = (await api(config, '/api/v1/models/'))?.data ?? []
   const video = installed.filter((m) => m.type === 'Text-to-Video' || (m.capabilities ?? []).includes('Video') || (m.capabilities ?? []).includes('video'))
   if (video.length === 0) {
@@ -1496,7 +1666,7 @@ async function pickVideoModel(config, signal) {
   const running = ranked.find((m) => state.runningIds.includes(m.model_id))
   if (running) return { model: running.model_id, loaded: null }
   const target = ranked[0]
-  const loaded = await ensureModelLoaded(config, target.model_id)
+  const loaded = await ensureModelLoaded(config, target.model_id, [], { exec, intent: 'video', force })
   if (loaded.state !== 'ready') throw new Error(`Could not load ${target.model_id}: ${loaded.error ?? 'unknown error'}`)
   return { model: target.model_id, loaded }
 }
@@ -1529,8 +1699,8 @@ async function fetchVideoBytes(config, id, job, signal) {
  */
 const MUSIC_ENDPOINTS = ['/v1/audio/generations', '/v1/audio/music', '/v1/music/generations', '/v1/audio/speech']
 
-async function runMusic(config, { prompt, lyrics = null, model = null, signal, onProgress, seconds = null }) {
-  const { model: chosen, port } = await musicInstance(config, model, signal)
+async function runMusic(config, { prompt, lyrics = null, model = null, signal, onProgress, seconds = null, exec = null, force = false }) {
+  const { model: chosen, port } = await musicInstance(config, model, signal, exec, force)
   const notes = []
   const attemptBodies = [
     { model: chosen, prompt, ...(lyrics ? { lyrics } : {}), ...(seconds ? { duration: seconds } : {}) },
@@ -1566,14 +1736,14 @@ async function runMusic(config, { prompt, lyrics = null, model = null, signal, o
 }
 
 /** The running music model and its port; loads one when the device is idle. */
-async function musicInstance(config, model, signal) {
+async function musicInstance(config, model, signal, exec = null, force = false) {
   const installed = (await api(config, '/api/v1/models/'))?.data ?? []
   const music = installed.filter((m) => (m.capabilities ?? []).includes('music') || m.type === 'Music Generation')
   if (music.length === 0) throw new Error('No music model is installed. Add one from Settings → Tiiny (for example m-a-p/YuE2-3B).')
   const state = await deviceModelState(config)
   const wanted = model ? music.find((m) => m.model_id === model) : (music.find((m) => state.runningIds.includes(m.model_id)) ?? music[0])
   if (!wanted) throw new Error(`${model} is not an installed music model. Installed: ${music.map((m) => m.model_id).join(', ')}.`)
-  const loaded = await ensureModelLoaded(config, wanted.model_id)
+  const loaded = await ensureModelLoaded(config, wanted.model_id, [], { exec, intent: 'music', force })
   if (loaded.state !== 'ready') throw new Error(`Could not load ${wanted.model_id}: ${loaded.error ?? 'unknown error'}`)
   const after = await deviceModelState(config)
   const instance = after.instances.find((i) => i.model_id === wanted.model_id && i.status === 'running')
@@ -2200,7 +2370,7 @@ async function deviceIsBusy(config) {
  * evicting someone else's model. `force: true` (the shared-device override)
  * loads regardless and reports what had to go.
  */
-async function prepareSpeechDevice(config, request, { signal, onProgress, force = false }) {
+async function prepareSpeechDevice(config, request, { signal, onProgress, force = false, exec = null }) {
   const state = await readySpeechState(config, signal)
   if (state.running.length > 0) {
     const picked = pickSpeechModel(state.running, request)
@@ -2222,7 +2392,7 @@ async function prepareSpeechDevice(config, request, { signal, onProgress, force 
   const failures = []
   for (const meta of catalogue) {
     onProgress?.({ line: `loading ${meta.display_name ?? meta.id} on an idle device` })
-    const loaded = await ensureModelLoaded(config, meta.model_id)
+    const loaded = await ensureModelLoaded(config, meta.model_id, [], { exec, intent: 'speech' })
     if (loaded.state !== 'ready') {
       failures.push(`${meta.model_id}: ${loaded.error ?? 'could not be loaded'}`)
       continue
@@ -2411,7 +2581,7 @@ async function runSpeechTool(child, exec, config, { request, args, kind, label, 
       let ready = null
       if (base.kind !== 'clone' && !force) {
         ready = await readySpeechState(config, signal)
-        if (ready.running.length === 0) ready = await prepareSpeechDevice(config, base, { signal, onProgress })
+        if (ready.running.length === 0) ready = await prepareSpeechDevice(config, base, { signal, onProgress, exec })
       }
       // Pick the running instance for this request. A described voice needs a
       // design instance and a preset needs a preset-capable one; nothing is
@@ -3354,6 +3524,12 @@ export const __inboxTesting = { notifyBackgroundImage }
 
 export const __videoTesting = { runTextToVideo, VIDEO_PREFERENCE, rankVideoModels }
 
+export const __leaseTesting = {
+  conflictVerdict,
+  claimModels, releaseModels, liveLeases, foreignLeases, describeHolders, readLeaseRecords,
+  deviceConflict, LEASE_TTL_MS, LEASES_DIR,
+}
+
 export const __speechTesting = {
   speechInstances, pickSpeechModel, resolveVoiceRequest, synthesize, saveVoice,
   readVoiceLibrary, findVoice, prepareReference, validateSpeechArgs, speechModes, nameSampleText,
@@ -3748,6 +3924,69 @@ function writeCadExport(session, target, { part, size, view, scene }) {
 
 export function apply(ctx, config = {}) {
   ctx.tools.register(textTool({
+    name: 'tiiny_activity',
+    description: 'Show what the Tiiny is doing right now and who is doing it: running models with their in-flight request counts, models loading, '
+      + 'in-flight video jobs, and the leases other agent sessions hold on the device. '
+      + 'Ask this before starting a long render or loading a model: the device is shared, and a load that does not fit will displace another session mid-work.',
+    parameters: params(),
+    async execute(args, exec) {
+      const session = exec?.agent?.id ?? null
+      const [npu, running, videos] = await Promise.all([
+        settle(api(config, '/api/v1/models/npu/status')),
+        settle(api(config, '/api/v1/models/running')),
+        settle(call(config, '/v1/videos', { host: 'openai.api.tiiny', timeoutMs: 8000 })),
+      ])
+      const instances = running.ok ? running.value?.instances?.running ?? [] : []
+      const pending = running.ok ? running.value?.pending ?? [] : []
+      const jobs = videos.ok ? (videos.value?.data ?? []).filter((v) => !['completed', 'failed'].includes(String(v.status))) : []
+      const leases = liveLeases()
+      const mine = leases.filter((l) => l.session === session)
+      const others = leases.filter((l) => l.session !== session)
+      const free = npu.ok ? npu.value?.npu_available ?? null : null
+      const computing = instances.filter((m) => Number(m.active_request_count ?? 0) > 0)
+
+      const lines = []
+      lines.push(computing.length > 0
+        ? `The Tiiny is WORKING: ${computing.map((m) => `${m.model_id.split('/').pop()} (${m.active_request_count} request(s))`).join(', ')}.`
+        : instances.length > 0 ? 'The Tiiny is idle: models are loaded, nothing is computing.' : 'No models are loaded; the device is idle.')
+      if (free !== null) lines.push(`NPU free: ${free}%`)
+      if (instances.length > 0) {
+        lines.push('')
+        lines.push('Loaded:')
+        for (const m of instances) lines.push(`- ${m.model_id} · port ${m.port ?? '?'} · ${m.active_request_count ?? 0} request(s) in flight`)
+      }
+      if (pending.length > 0) lines.push(`Loading: ${pending.join(', ')}`)
+      if (jobs.length > 0) {
+        lines.push('')
+        lines.push('Jobs in flight:')
+        for (const j of jobs) lines.push(`- ${j.id} ${j.model ?? ''} ${j.status} ${j.progress ?? 0}%`)
+      }
+      lines.push('')
+      if (mine.length > 0) lines.push(`Your session holds: ${describeHolders(mine).join(' | ')}`)
+      if (others.length > 0) {
+        lines.push('Other sessions hold:')
+        for (const line of describeHolders(others)) lines.push(`- ${line}`)
+      } else {
+        lines.push('No other session holds a lease.')
+      }
+      lines.push('')
+      lines.push(computing.length > 0 || others.length > 0
+        ? 'Loading a model that does not fit will now be refused unless you pass force: true.'
+        : 'The device is yours: a load that fits will not displace anyone.')
+      const text = lines.join('\n')
+      return {
+        text,
+        npuFree: free,
+        working: computing.map((m) => ({ model: m.model_id, requests: m.active_request_count })),
+        loaded: instances.map((m) => ({ model: m.model_id, port: m.port ?? null, requests: m.active_request_count ?? 0 })),
+        pending,
+        jobs: jobs.map((j) => ({ id: j.id, model: j.model ?? null, status: j.status, progress: j.progress ?? 0 })),
+        holders: others,
+      }
+    },
+  }))
+
+  ctx.tools.register(textTool({
     name: 'tiiny_status',
     description: 'Show the Tiiny Pocket device status: NPU utilization, loaded models, CPU/RAM, and hardware device health. '
       + 'Also returns those numbers as fields, so a caller can branch on free NPU without parsing the text.',
@@ -3812,16 +4051,20 @@ export function apply(ctx, config = {}) {
     name: 'tiiny_unload',
     description: 'Unload a running Tiiny model by id, or pass model="all" to unload every loaded model.',
     parameters: params({ model: { type: 'string', description: 'Model id to unload, or "all".' } }, ['model']),
-    async execute(args) {
+    async execute(args, exec) {
       const model = String(args.model ?? '').trim()
       if (!model) throw new Error('model is required (use "all" to unload everything).')
+      const session = exec?.agent?.id ?? null
       if (model.toLowerCase() === 'all') {
         const result = await api(config, '/api/v1/models/unload_all', { method: 'POST' })
         const stopped = result?.stopped_models ?? []
         const failed = result?.failed_models ?? []
+        if (stopped.length > 0) releaseModels({ session, models: stopped })
         return `Stopped ${stopped.length} model(s)${stopped.length ? `: ${stopped.join(', ')}` : ''}.${failed.length ? ` Failed: ${failed.join(', ')}` : ''}`
       }
       const result = await api(config, `/api/v1/models/${encodeURIComponent(model)}/stop`, { method: 'POST' })
+      // Give the device back to the others the moment you stop using it.
+      releaseModels({ session, models: [model] })
       return result?.message ?? `Unloaded ${model}.`
     },
   }))
@@ -4021,6 +4264,7 @@ export function apply(ctx, config = {}) {
         size: { type: 'string', description: 'Output size as WIDTHxHEIGHT, e.g. 1024x1024. Omit for the model default.' },
         save_path: { type: 'string', description: 'Where to save the image, absolute or relative to the session working directory. Omit for tiiny-images/ under the working directory.' },
         background: { type: 'boolean', description: 'Default true: start a harness background job and return its id at once; the finished image is posted to the conversation and the completion notice carries the path. Generating takes minutes when the image model is not loaded, so keep the default unless you know it is running. Pass false only for an already-loaded model to wait in this call.' },
+              force: { type: 'boolean', description: 'Take the device even if another session is using it. The guard refuses a load that would displace a render or model another session holds; this overrides that.' },
       }, ['prompt']),
       output: {
         schema: imageResultSchema(),
@@ -4047,7 +4291,7 @@ export function apply(ctx, config = {}) {
             label: `Image: ${prompt.slice(0, 70)}`,
             sessionId: exec.agent?.id,
             work: async ({ signal, onProgress }) => {
-              const result = await runImageOperation(config, { edit: false, model, signal, exec, makeBody, onProgress })
+              const result = await runImageOperation(config, { edit: false, model, signal, exec, makeBody, onProgress, force: args.force === true })
               const finished = await finishImage(child, exec, result, { prompt, savePath: args.save_path, label: 'generate', background: true })
               markTiinyDelivered(jobId)
               return `Image saved: ${finished.path}`
@@ -4055,7 +4299,7 @@ export function apply(ctx, config = {}) {
           })
           return { status: 'running', jobId, notes: [] }
         }
-        const result = await runImageOperation(config, { edit: false, model, signal: exec.signal, exec, makeBody })
+        const result = await runImageOperation(config, { edit: false, model, signal: exec.signal, exec, makeBody, force: args.force === true })
         return await finishImage(child, exec, result, { prompt, savePath: args.save_path, label: 'generate' })
       },
     })
@@ -4073,6 +4317,7 @@ export function apply(ctx, config = {}) {
         model: { type: 'string', description: 'Device edit-capable image model id. Omit to auto-select.' },
         save_path: { type: 'string', description: 'Where to save the edited image. Omit for tiiny-images/ under the working directory.' },
         background: { type: 'boolean', description: 'Default true: start a harness background job and return its id at once; the finished image is posted to the conversation and the completion notice carries the path. Generating takes minutes when the image model is not loaded, so keep the default unless you know it is running. Pass false only for an already-loaded model to wait in this call.' },
+              force: { type: 'boolean', description: 'Take the device even if another session is using it. The guard refuses a load that would displace a render or model another session holds; this overrides that.' },
       }, ['image_path', 'prompt']),
       output: {
         schema: imageResultSchema(),
@@ -4105,7 +4350,7 @@ export function apply(ctx, config = {}) {
             label: `Edit image: ${prompt.slice(0, 60)}`,
             sessionId: exec.agent?.id,
             work: async ({ signal, onProgress }) => {
-              const result = await runImageOperation(config, { edit: true, model, signal, exec, editFile, makeBody, onProgress })
+              const result = await runImageOperation(config, { edit: true, model, signal, exec, editFile, makeBody, onProgress, force: args.force === true })
               const finished = await finishImage(child, exec, result, { prompt, savePath: args.save_path, label: 'edit', background: true })
               markTiinyDelivered(jobId)
               return `Image saved: ${finished.path}`
@@ -4113,7 +4358,7 @@ export function apply(ctx, config = {}) {
           })
           return { status: 'running', jobId, notes: [] }
         }
-        const result = await runImageOperation(config, { edit: true, model, signal: exec.signal, exec, editFile, makeBody })
+        const result = await runImageOperation(config, { edit: true, model, signal: exec.signal, exec, editFile, makeBody, force: args.force === true })
         return await finishImage(child, exec, result, { prompt, savePath: args.save_path, label: 'edit' })
       },
     })
@@ -4131,6 +4376,7 @@ export function apply(ctx, config = {}) {
         quality: { type: 'string', enum: ['fast', 'balance', 'quality'], description: 'Inference and asset quality tier. Omit for the device default (balance).' },
         background: { type: 'boolean', description: 'Default true: start a harness background job and return its id at once. The pipeline loads the model first and runs for several minutes, so this is the only practical mode for a first run; progress and ETA appear in the conversation and the Jobs list, and the completion notice carries the saved path.' },
         preprocess: { type: 'boolean', description: 'Normalize contrast and isolate the subject before the 3D stages (default true). Turn off only when the input is already a clean, isolated cutout.' },
+              force: { type: 'boolean', description: 'Take the device even if another session is using it. The guard refuses a load that would displace a render or model another session holds; this overrides that.' },
       }, ['image_path']),
       output: {
         schema: {
@@ -4198,6 +4444,8 @@ export function apply(ctx, config = {}) {
             quality,
             signal,
             onProgress,
+            exec,
+            force: args.force === true,
             preprocess: args.preprocess !== false && !(config.threeD && config.threeD.preprocess === false),
           })
           mkdirSync(dirname(target), { recursive: true })
@@ -4208,7 +4456,7 @@ export function apply(ctx, config = {}) {
 
         if (args.background === false) {
           const result = await runImageTo3D(config, {
-            image: source, mediaType, name: basename(sourcePath), quality, signal: exec.signal,
+            image: source, mediaType, name: basename(sourcePath), quality, signal: exec.signal, exec, force: args.force === true,
             preprocess: args.preprocess !== false && !(config.threeD && config.threeD.preprocess === false),
           })
           mkdirSync(dirname(target), { recursive: true })
@@ -4321,6 +4569,7 @@ export function apply(ctx, config = {}) {
         image_path: { type: 'string', description: 'Optional start frame, relative to the working directory, sent as the multipart field the device expects (input_reference). Forces 1344x768, the only canvas that renders conditioning.' },
         save_path: { type: 'string', description: 'Where to save the .mp4. Omit for tiiny-videos/.' },
         background: { type: 'boolean', description: 'Default true: return a job id at once and collect it with tiiny_jobs.' },
+              force: { type: 'boolean', description: 'Take the device even if another session is using it. The guard refuses a load that would displace a render or model another session holds; this overrides that.' },
       }, ['prompt']),
       output: {
         schema: {
@@ -4355,7 +4604,7 @@ export function apply(ctx, config = {}) {
         }
         const work = async ({ signal, onProgress }) => {
           const result = await runTextToVideo(config, {
-            prompt, model: args.model ?? null, image: startImage, signal, onProgress,
+            prompt, model: args.model ?? null, image: startImage, signal, onProgress, exec, force: args.force === true,
             seconds: args.seconds ?? null, width: args.width ?? null, height: args.height ?? null, fps: args.fps ?? null,
           })
           mkdirSync(dirname(target), { recursive: true })
@@ -4393,6 +4642,7 @@ export function apply(ctx, config = {}) {
         seconds: { type: 'number', description: 'Requested length in seconds, when the service honours it.' },
         save_path: { type: 'string', description: 'Where to save the audio. Omit for tiiny-music/.' },
         background: { type: 'boolean', description: 'Default true: return a job id at once and collect it with tiiny_jobs.' },
+              force: { type: 'boolean', description: 'Take the device even if another session is using it. The guard refuses a load that would displace a render or model another session holds; this overrides that.' },
       }, ['prompt']),
       output: {
         schema: {
@@ -4417,7 +4667,7 @@ export function apply(ctx, config = {}) {
         const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
         const stamp = new Date().toISOString().replace(/[:.]/g, '-')
         const work = async ({ signal, onProgress }) => {
-          const result = await runMusic(config, { prompt, lyrics: args.lyrics ?? null, model: args.model ?? null, signal, onProgress, seconds: args.seconds ?? null })
+          const result = await runMusic(config, { prompt, lyrics: args.lyrics ?? null, model: args.model ?? null, signal, onProgress, seconds: args.seconds ?? null, exec, force: args.force === true })
           const target = args.save_path
             ? resolve(cwd, String(args.save_path))
             : join(cwd, 'tiiny-music', `tiiny-music-${stamp}${audioExtension(result.mediaType)}`)

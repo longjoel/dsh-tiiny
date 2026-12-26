@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.0] - 2026-12-26
+
+### Added
+
+- **Device leases: agents now know what the Tiiny is working on, and who.**
+  Several workspaces drive one NPU. The device reports `active_request_count`,
+  which proves *someone* is computing but never says who; an agent that checked
+  only `npu_available` would evict a model another project was mid-render on —
+  which is exactly what happened while investigating the 0.1.64 firmware.
+
+  Every load now writes a lease (`~/.dsh/storages/tiiny-device/leases/<session>.json`)
+  with the model, the intent, the workspace, a heartbeat, and a ten-minute expiry.
+  One atomic file per session, so concurrent writers never clobber each other.
+- **A guard before any load that would displace someone.** When free NPU is short
+  and either another model has requests in flight or another session holds a live
+  lease, the load is refused with the holder named and `force: true` as the
+  documented override. A load that fits is never blocked.
+- **`tiiny_activity`** — what the device is doing right now: running models with
+  in-flight request counts, models loading, video jobs in flight, and who holds
+  what, from which workspace, how long ago.
+- `force` on `tiiny_image_generate`, `tiiny_image_edit`, `tiiny_image_to_3d`,
+  `tiiny_text_to_video` and `tiiny_music` to override the guard deliberately.
+- [`docs/SHARED-DEVICE.md`](docs/SHARED-DEVICE.md) — the lease and guard contract,
+  including what stays advisory (a tool calling the API directly is invisible to
+  leases; `active_request_count` is the only signal that covers everyone).
+- `npm run lease` — 17 device-free checks over the store, expiry, and the
+  conflict verdict, wired into CI.
+
 ## [0.24.0] - 2026-12-12
 
 ### Fixed
