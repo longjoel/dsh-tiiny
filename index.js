@@ -645,10 +645,26 @@ async function waitForModelRunning(config, model, timeoutMs = 120000) {
  *   - live leases from other sessions, which say who, with what intent.
  * `force: true` overrides, because sometimes you do need the device.
  */
-function conflictVerdict({ model = null, free, needed, computing = [], holders = [], force = false, now = Date.now() }) {
+function conflictVerdict({ model = null, free, needed, computing = [], holders = [], protect = [], force = false, now = Date.now() }) {
   if (force) return null
-  // It fits: nothing is displaced, so nobody's work is at risk.
-  if (!(needed > free)) return null
+  // It fits with room to spare: nothing is displaced, so nobody's work is at risk.
+  // The device evicts conservatively — a model can disappear at a load that its
+  // advertised share says should fit — so leave a margin while a conversation is
+  // running rather than winning the arithmetic and losing the model.
+  const conversationRunning = computing.some((m) => protect.includes(m.model))
+  const margin = conversationRunning ? 12 : 0
+  if (!(needed > free - margin)) return null
+  // The conversation's own model is never a displacement candidate. Losing it
+  // mid-turn does not slow the agent down, it leaves the turn with no model to
+  // continue on — which is how a background image job used to end a session.
+  const guarded = computing.filter((m) => protect.includes(m.model) && m.model !== model)
+  if (guarded.length > 0) {
+    const names = guarded.map((m) => String(m.model).split('/').pop()).join(', ')
+    const message = `Loading ${model ?? 'that model'} needs ${needed}% NPU and only ${free}% is free, `
+      + `and ${names} is the model running this conversation: evicting it would leave the agent unable to continue. `
+      + 'Free space first (tiiny_unload), choose a smaller model, or pass force: true to accept a broken turn.'
+    return { message, conflict: { free, needed, conversation: guarded.map((m) => m.model), computing: guarded } }
+  }
   const busy = computing.filter((m) => Number(m.requests ?? 0) > 0 && m.model !== model)
   if (busy.length === 0 && holders.length === 0) return null
   const parts = []
@@ -668,12 +684,14 @@ async function deviceConflict(config, { model, meta, exec, intent = null, force 
   if (!(needed > free)) return null
   const running = await settle(api(config, '/api/v1/models/running'))
   const instances = running.ok ? running.value?.instances?.running ?? [] : []
+  const conversation = conversationModel(exec)
   const verdict = conflictVerdict({
     model,
     free,
     needed,
     computing: instances.map((m) => ({ model: m.model_id, requests: Number(m.active_request_count ?? 0) })),
     holders: foreignLeases(exec?.agent?.id ?? null),
+    protect: conversation ? [conversation] : [],
   })
   if (!verdict) return null
   const error = new Error(verdict.message)
@@ -694,6 +712,7 @@ async function ensureModelLoaded(config, model, unload = [], context = {}) {
   // would displace work another session is doing; a lease is written once the
   // model is actually up, so other agents can see who holds it.
   const session = context.exec?.agent?.id ?? null
+  await noteConversation(config, context.exec)
   const conflict = await settle(deviceConflict(config, { model, meta, exec: context.exec, intent: context.intent, force: context.force === true }))
   if (!conflict.ok && conflict.error) throw conflict.error
 
@@ -737,6 +756,32 @@ async function ensureModelLoaded(config, model, unload = [], context = {}) {
   if (waited.ok) {
     const evicted = before.runningIds.filter((id) => id !== model && !waited.state.runningIds.includes(id))
     claimModels({ session, workspace: context.workspace ?? null, models: [model], intent: context.intent ?? null })
+
+    // Did the device take the conversation's own model to make room, even
+    // though the new one appeared to fit? Then nothing this call wanted to do
+    // can run: put the conversation's model back (unloading the newcomer if
+    // that is what it takes) and fail loudly instead of leaving a turn with no
+    // model to continue on.
+    const conversation = conversationModel(context.exec)
+    if (!context.restoring && conversation && conversation !== model && before.runningIds.includes(conversation) && !waited.state.runningIds.includes(conversation)) {
+      const restored = await ensureModelLoaded(config, conversation, [model], { exec: context.exec, force: true, restoring: true, intent: 'conversation' })
+      if (restored.state === 'ready') {
+        return {
+          state: 'error',
+          model,
+          error: `The device evicted ${conversation} — the model running this conversation — to load ${model}. `
+            + `${conversation} has been restored and ${model} unloaded, so nothing ran. `
+            + 'Free NPU first (tiiny_unload another model) and retry.',
+        }
+      }
+      return {
+        state: 'error',
+        model,
+        error: `The device evicted ${conversation} (this conversation's model) to load ${model}, and restoring it failed: ${restored.error ?? 'unknown reason'}. `
+          + `Load ${conversation} again with tiiny_load before continuing.`,
+      }
+    }
+
     return {
       state: 'ready',
       model,
@@ -847,13 +892,39 @@ async function imageModelCandidates(config, { edit = false } = {}) {
  * Loading an image model can evict the conversation's own chat model. Put it
  * back after the image operation so the conversation keeps working.
  */
+/**
+ * The model this conversation is running on, whatever the route is called.
+ *
+ * Evicting it is uniquely bad: the agent's next completion goes to that model,
+ * so the turn does not merely slow down, it has no brain to continue with. The
+ * provider name is deliberately not required to be "tiiny" — a route pointing at
+ * the device under any name is still this device's model.
+ */
+function conversationModel(exec) {
+  try {
+    const routed = exec?.agent?.session?.requestHeader?.()?.config ?? {}
+    const model = routed.model ?? exec?.agent?.options?.model ?? null
+    return model ? String(model) : null
+  } catch { return null }
+}
+
+/** Record a lease for the conversation model so other sessions see it too. */
+async function noteConversation(config, exec) {
+  const model = conversationModel(exec)
+  if (!model || !exec?.agent?.id) return
+  const running = await settle(api(config, '/api/v1/models/running'))
+  const ids = running.ok ? (running.value?.instances?.running ?? []).map((m) => m.model_id) : []
+  if (!ids.includes(model)) return
+  claimModels({ session: exec.agent.id, models: [model], intent: 'conversation' })
+}
+
 async function restoreChatModel(config, exec) {
   try {
     if (!exec?.agent) return null
-    const routed = exec.agent.session.requestHeader()?.config
-    const provider = routed?.provider ?? exec.agent.options.provider
-    const model = routed?.model ?? exec.agent.options.model
-    if (provider !== 'tiiny' || !model) return null
+    // Not gated on the provider name: a route pointing at this device is this
+    // device's model whatever it is called, and losing it ends the turn.
+    const model = conversationModel(exec)
+    if (!model) return null
     const state = await deviceModelState(config)
     if (state.runningIds.includes(model)) return null
     let restored = await ensureModelLoaded(config, model)
@@ -866,9 +937,13 @@ async function restoreChatModel(config, exec) {
         .map((r) => r.model_id)
       if (imageIds.length > 0) restored = await ensureModelLoaded(config, model, imageIds)
     }
-    return restored.state === 'ready' ? `Reloaded ${model} for the conversation after the image load.` : null
-  } catch {
-    return null
+    if (restored.state === 'ready') return `Reloaded ${model} for the conversation after the image load.`
+    // Silently returning here is what made this feel like a dead session: the
+    // model was gone and nothing said so.
+    return `WARNING: ${model} — the model running this conversation — is not loaded and could not be restored (${restored.error ?? 'unknown reason'}). `
+      + 'The next reply may fail until it is loaded again with tiiny_load.'
+  } catch (error) {
+    return `WARNING: could not verify the conversation model (${String(error?.message ?? error).slice(0, 120)}).`
   }
 }
 
@@ -3361,6 +3436,10 @@ function publicTiinyJob(entry) {
 // Model-facing tools
 // ---------------------------------------------------------------------------
 
+// Errors that mean "the device cannot answer right now" — a configuration gap,
+// an unreachable host, or an upstream 5xx — rather than a fault in this server.
+const DEVICE_UNAVAILABLE = /no tiiny device address|cannot reach tiiny|failed \(5\d\d\)|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|socket hang up/i
+
 function params(properties = {}, required = []) {
   return { type: 'object', additionalProperties: false, properties, required }
 }
@@ -5167,7 +5246,7 @@ export function apply(ctx, config = {}) {
               // server fault: a 503 with the reason lets the panel show it and
               // keeps a device-less environment (CI) meaningful.
               const message = String(error?.message ?? error)
-              if (/no tiiny device address|cannot reach tiiny/i.test(message)) return send(503, { error: message })
+              if (DEVICE_UNAVAILABLE.test(message)) return send(503, { error: message })
               throw error
             }
           }
@@ -5207,7 +5286,7 @@ export function apply(ctx, config = {}) {
               return send(200, { models: await speechInstances(config) })
             } catch (error) {
               const message = String(error?.message ?? error)
-              if (/no tiiny device address|cannot reach tiiny/i.test(message)) return send(503, { models: [], error: message })
+              if (DEVICE_UNAVAILABLE.test(message)) return send(503, { models: [], error: message })
               throw error
             }
           }

@@ -65,6 +65,36 @@ nothing to negotiate.
 `force: true` on `tiiny_image_generate`, `tiiny_image_edit`, `tiiny_image_to_3d`,
 `tiiny_text_to_video` and `tiiny_music` overrides the guard deliberately.
 
+## The conversation's own model is sacred
+
+Offline, the device is the *only* inference: the agent's replies come from a model
+on this NPU. Evicting that model does not slow the turn down — the next completion
+has no model to go to, and the session simply stops.
+
+With `background: true` as the default, this was easy to hit: the tool returned at
+once, the job loaded an image model minutes later, and the agent's next request
+went out while its own model was being swapped out. Restoring it afterwards was
+far too late.
+
+Three things now prevent it:
+
+1. **It is identified, not assumed.** `conversationModel(exec)` reads the session's
+   routed model and protects it whatever the provider is called — a route pointing
+   at this device is this device's model even if it is not named `tiiny`.
+2. **It is never a displacement candidate.** When a load would not fit, the guard
+   refuses rather than take it, and says so:
+   *"…and Qwen4 is the model running this conversation: evicting it would leave
+   the agent unable to continue."*
+3. **If the device takes it anyway, it is put back.** A load that appears to fit
+   can still displace a model — the device evicts conservatively — so after every
+   successful load the plugin checks whether the conversation model survived. If
+   it did not, the newcomer is unloaded, the conversation model is restored, and
+   the tool fails with an explanation instead of leaving a turn with no brain.
+
+A load attempted while a conversation is running also keeps a **12% NPU margin**,
+so the plugin refuses slightly early rather than winning the arithmetic and losing
+the model.
+
 ## Looking before you leap
 
 `tiiny_activity` answers "what is the device doing, and who is doing it":

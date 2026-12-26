@@ -68,6 +68,34 @@ check('loading the model already computing is allowed', verdict({ model: 'Y', fr
 const holder = verdict({ model: 'X', free: 10, needed: 46, computing: [], holders: [{ session: 's', workspace: '/work/jungle-perils', holds: [{ model: 'Lightricks/LTX-2.5-distilled', intent: 'video: shot 12', heartbeatAt: Date.now() }] }] })
 check('another session\'s lease is named in the refusal', holder !== null && /jungle-perils/.test(holder.message), holder?.message)
 
+// The model running the conversation must never be the thing that gets evicted:
+// that does not slow a turn down, it leaves the turn with no model to continue on.
+// The device is short of room (needed > free), so something must go — and the
+// conversation's model is the one thing that must not.
+const conversation = verdict({
+  model: 'Lightricks/LTX-2.5-distilled', free: 20, needed: 46,
+  computing: [{ model: 'orcarouter/Qwen4-35B-A3B-Uncensored', requests: 0 }],
+  protect: ['orcarouter/Qwen4-35B-A3B-Uncensored'],
+})
+check('displacing the conversation model is refused', conversation !== null && /running this conversation/.test(conversation.message), conversation?.message)
+check('the refusal names the model to protect', /Qwen4/.test(conversation?.message ?? ''))
+check('a load that still fits beside it is allowed', verdict({
+  model: 'Tongyi-MAI/Z-Image-Turbo', free: 80, needed: 23,
+  computing: [{ model: 'Qwen4', requests: 0 }], protect: ['Qwen4'],
+}) === null)
+// The device has evicted a running model even when the arithmetic said it fit,
+// so a conversation in progress keeps a margin of headroom.
+check('a tight fit is refused while a conversation is running', verdict({
+  model: 'Tongyi-MAI/Z-Image-Turbo', free: 30, needed: 23,
+  computing: [{ model: 'Qwen4', requests: 0 }], protect: ['Qwen4'],
+}) !== null)
+check('the same tight fit is allowed with nothing to protect', verdict({
+  model: 'Tongyi-MAI/Z-Image-Turbo', free: 30, needed: 23, computing: [], protect: [],
+}) === null)
+check('force still overrides the conversation guard', verdict({
+  model: 'X', free: 0, needed: 90, computing: [{ model: 'Qwen4', requests: 0 }], protect: ['Qwen4'], force: true,
+}) === null)
+
 if (failures > 0) {
   console.error(`\n${failures} lease check(s) failed`)
   process.exit(1)

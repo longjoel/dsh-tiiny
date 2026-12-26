@@ -80,8 +80,11 @@ for (const path of ['/cleanup', '/downloads', '/voices', '/jobs', '/defaults']) 
 // Device-dependent route: 200 with a model list, or 503 explaining why not.
 {
   const r = await call('GET', '/speech/models')
-  const ok = deviceAvailable ? (r.status === 200 && Array.isArray(r.json?.models)) : (r.status === 503 && typeof r.json?.error === 'string')
-  check(`GET /speech/models handles ${deviceAvailable ? 'a device' : 'no device'}`, ok, `${r.status} ${JSON.stringify(r.json ?? {}).slice(0, 80)}`)
+  // A busy shared device can answer 502/503 mid-run; both mean "not available
+  // now", and both must carry a reason. Neither is a 500.
+  const ok = (r.status === 200 && Array.isArray(r.json?.models))
+    || (r.status === 503 && typeof r.json?.error === 'string')
+  check('GET /speech/models answers with models or a reason', ok, `${r.status} ${JSON.stringify(r.json ?? {}).slice(0, 80)}`)
 }
 
 // GET /defaults must not be shadowed by the POST guard — the 0.17.0 bug.

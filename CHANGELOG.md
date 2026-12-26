@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.0] - 2026-12-26
+
+### Fixed
+
+- **Loading an image model could evict the model running the conversation, and
+  the session never resumed.** Offline the device is the only inference, so the
+  agent's next completion has nowhere to go. With `background: true` as the
+  default the job loaded its model long after the tool returned — right as the
+  agent sent its next request — and the existing restore ran only after
+  generation finished, minutes too late, and silently returned `null` when it
+  failed.
+
+  Now:
+  - the conversation's model is identified from the session route and protected
+    **whatever the provider is called** (it previously required the name `tiiny`);
+  - the guard refuses a load that would displace it, naming it;
+  - after every successful load the plugin checks the conversation model survived,
+    and if the device took it anyway — which it does, evicting conservatively even
+    when the arithmetic says a load fits — the newcomer is unloaded, the
+    conversation model restored, and the tool fails with an explanation;
+  - a 12% NPU margin is required while a conversation is running;
+  - a failed restore is now reported in the tool result instead of `null`.
+
+### Added
+
+- `npm run lease` grows to 21 checks, covering conversation protection, the
+  headroom margin, and `force`.
+
+### Fixed
+
+- `/summary` and `/speech/models` answered **500** when the device itself failed
+  upstream (a 502 while it was busy). An unavailable device is a service
+  condition: they now answer 503 with the reason, which is also what the panel
+  renders and what the route test accepts.
+
 ## [0.25.0] - 2026-12-26
 
 ### Added
