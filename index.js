@@ -42,6 +42,8 @@ const TIINY_CONFIG = join(homedir(), '.local', 'tiiny', 'config.json')
 
 const LEASES_DIR = process.env.TIINY_LEASES_DIR ?? join(homedir(), '.dsh', 'storages', 'tiiny-device', 'leases')
 const LEASE_TTL_MS = 10 * 60 * 1000
+// NPU headroom kept free while a conversation is running (percent).
+const VIDEO_CONVERSATION_MARGIN = 12
 
 function leaseDir() {
   const dir = LEASES_DIR
@@ -86,6 +88,16 @@ function liveLeases(now = Date.now()) {
  * already held. Written atomically: a reader never sees a torn file.
  */
 function claimModels({ session, workspace = null, models = [], intent = null, now = Date.now() }) {
+  try {
+    return claimModelsUnsafe({ session, workspace, models, intent, now })
+  } catch {
+    // Advisory attribution only: an unwritable lease directory (a sandbox, a
+    // read-only profile) must not turn a working tool call into a failure.
+    return null
+  }
+}
+
+function claimModelsUnsafe({ session, workspace = null, models = [], intent = null, now = Date.now() }) {
   if (!session || models.length === 0) return null
   const path = leasePath(session)
   let record = { session, workspace, holds: [] }
@@ -109,6 +121,10 @@ function claimModels({ session, workspace = null, models = [], intent = null, no
 
 /** Drop one model, or every model, from this session's lease. */
 function releaseModels({ session, models = null }) {
+  try { releaseModelsUnsafe({ session, models }) } catch { /* advisory */ }
+}
+
+function releaseModelsUnsafe({ session, models = null }) {
   if (!session) return
   const path = leasePath(session)
   let record
@@ -652,7 +668,7 @@ function conflictVerdict({ model = null, free, needed, computing = [], holders =
   // advertised share says should fit — so leave a margin while a conversation is
   // running rather than winning the arithmetic and losing the model.
   const conversationRunning = computing.some((m) => protect.includes(m.model))
-  const margin = conversationRunning ? 12 : 0
+  const margin = conversationRunning ? VIDEO_CONVERSATION_MARGIN : 0
   if (!(needed > free - margin)) return null
   // The conversation's own model is never a displacement candidate. Losing it
   // mid-turn does not slow the agent down, it leaves the turn with no model to
@@ -872,7 +888,7 @@ function supportsImageEditing(meta) {
  * models, then models with a recent device-side failure (still tried when they
  * are the only option).
  */
-async function imageModelCandidates(config, { edit = false } = {}) {
+async function imageModelCandidates(config, { edit = false, exec = null } = {}) {
   const installed = (await api(config, '/api/v1/models/'))?.data ?? []
   const state = await deviceModelState(config)
   let candidates = installed.filter(isImageModel)
@@ -881,9 +897,23 @@ async function imageModelCandidates(config, { edit = false } = {}) {
   const suspect = (m) => health[m.model_id] !== undefined && Date.now() - health[m.model_id].at < IMAGE_HEALTH_TTL_MS
   const healthy = candidates.filter((m) => !suspect(m))
   const broken = candidates.filter(suspect)
+
+  // Offline, the chat model and the image model share one NPU. Prefer a model
+  // that fits *beside* the conversation's model over a bigger one that would
+  // force it out — 63% Qwen-Image next to a 48% chat model cannot both stay.
+  const conversation = conversationModel(exec)
+  const conversationLoaded = conversation && state.runningIds.includes(conversation)
+  let budget = Infinity
+  if (conversationLoaded) {
+    const free = Number(state.npu?.npu_available ?? 100)
+    budget = free - VIDEO_CONVERSATION_MARGIN
+  }
+  const fits = (m) => !conversationLoaded || Number(m.npu_usage ?? 0) <= budget
+
   const rank = (list) => [
     ...list.filter((m) => state.runningIds.includes(m.model_id)),
-    ...list.filter((m) => !state.runningIds.includes(m.model_id)),
+    ...list.filter((m) => !state.runningIds.includes(m.model_id) && fits(m)),
+    ...list.filter((m) => !state.runningIds.includes(m.model_id) && !fits(m)),
   ]
   return [...rank(healthy), ...rank(broken)]
 }
@@ -910,12 +940,47 @@ function conversationModel(exec) {
 
 /** Record a lease for the conversation model so other sessions see it too. */
 async function noteConversation(config, exec) {
+  try {
   const model = conversationModel(exec)
   if (!model || !exec?.agent?.id) return
   const running = await settle(api(config, '/api/v1/models/running'))
   const ids = running.ok ? (running.value?.instances?.running ?? []).map((m) => m.model_id) : []
   if (!ids.includes(model)) return
   claimModels({ session: exec.agent.id, models: [model], intent: 'conversation' })
+  } catch { /* advisory: never fail a turn over bookkeeping */ }
+}
+
+/** Is the model running this conversation currently loaded on the device? */
+async function conversationOnDevice(config, exec) {
+  const model = conversationModel(exec)
+  if (!model) return null
+  const state = await deviceModelState(config)
+  return state.runningIds.includes(model) ? { model, free: Number(state.npu?.npu_available ?? 100) } : null
+}
+
+/**
+ * Take the conversation's model out deliberately, so we decide when it returns.
+ *
+ * Offline, a chat model (48%) and a large image model (63%) cannot both sit on
+ * one NPU. Left to itself the device evicts the chat model and nothing brings it
+ * back; suspending it first means we know it is out, and can resume it when the
+ * work is done.
+ */
+async function suspendConversation(config, exec, note) {
+  const loaded = await conversationOnDevice(config, exec)
+  if (!loaded) return null
+  await api(config, `/api/v1/models/${encodeURIComponent(loaded.model)}/stop`, { method: 'POST' })
+  releaseModels({ session: exec?.agent?.id ?? null, models: [loaded.model] })
+  note?.(`Suspended ${loaded.model} — the model running this conversation — to make room; it is restored when this finishes.`)
+  return loaded.model
+}
+
+/** Bring the conversation's model back after a swap, and say what happened. */
+async function resumeConversation(config, exec, note) {
+  const noteFn = note ?? (() => {})
+  const restored = await restoreChatModel(config, exec)
+  if (restored) noteFn(restored)
+  return restored
 }
 
 async function restoreChatModel(config, exec) {
@@ -991,6 +1056,9 @@ function imageBytesFromResponse(body) {
  * API. In auto mode a failing model falls through to the next candidate.
  */
 async function runImageOperation(config, { edit = false, model = null, signal, makeBody, exec, editFile, onProgress, force = false }) {
+  // Set when the conversation's model had to be suspended for this operation;
+  // the existing restoreChatModel calls on both exits bring it back.
+  let resumeAfter = null
   let candidates
   if (model) {
     const installed = (await api(config, '/api/v1/models/'))?.data ?? []
@@ -1000,7 +1068,7 @@ async function runImageOperation(config, { edit = false, model = null, signal, m
     if (edit && !supportsImageEditing(meta)) throw new Error(`${model} does not support image editing.`)
     candidates = [meta]
   } else {
-    candidates = await imageModelCandidates(config, { edit })
+    candidates = await imageModelCandidates(config, { edit, exec })
     if (candidates.length === 0) {
       throw new Error(`${edit
         ? 'No image-editing model is downloaded on the device. Install one (for example Qwen/Qwen-Image-2.1) from Settings → Tiiny.'
@@ -1012,6 +1080,18 @@ async function runImageOperation(config, { edit = false, model = null, signal, m
   const failures = []
   for (const meta of candidates) {
     if (signal?.aborted) throw new Error('aborted')
+      // If this model cannot sit beside the conversation's model, take the
+      // conversation's model out on purpose rather than letting the device evict
+      // it silently: an evicted chat model never comes back on its own, and the
+      // next reply has nowhere to go.
+      {
+        const chat = await conversationOnDevice(config, exec)
+        const need = Number(meta.npu_usage ?? 0)
+        if (chat && need > chat.free - VIDEO_CONVERSATION_MARGIN) {
+          const stopped = await suspendConversation(config, exec, (line) => notes.push(line))
+          if (stopped) resumeAfter = stopped
+        }
+      }
     onProgress?.({ line: `preparing ${meta.display_name ?? meta.model_id}` })
     const loaded = await ensureModelLoaded(config, meta.model_id, [], { exec, intent: 'image', force })
     if (loaded.state !== 'ready') {
@@ -4364,7 +4444,10 @@ export function apply(ctx, config = {}) {
           const effective = size ?? defaultFor(selected)
           return { model: selected, prompt, n: 1, ...(effective === null || effective === undefined ? {} : { size: effective }) }
         }
-        if (args.background !== false) {
+        // Offline the agent's own model is on this NPU: a background job would suspend
+        // it while the next reply is being generated. Do the swap inside this call.
+        const inlineForChat = (await conversationOnDevice(config, exec)) !== null
+        if (args.background !== false && !inlineForChat) {
           const jobId = startTiinyJob(child, exec, {
             kind: 'image',
             label: `Image: ${prompt.slice(0, 70)}`,
@@ -4423,7 +4506,10 @@ export function apply(ctx, config = {}) {
         const model = args.model ? String(args.model).trim() : null
         const editFile = { data: source, mediaType, name: basename(sourcePath) }
         const makeBody = (selected) => ({ model: selected, prompt })
-        if (args.background !== false) {
+        // Offline the agent's own model is on this NPU: a background job would suspend
+        // it while the next reply is being generated. Do the swap inside this call.
+        const inlineForChat = (await conversationOnDevice(config, exec)) !== null
+        if (args.background !== false && !inlineForChat) {
           const jobId = startTiinyJob(child, exec, {
             kind: 'image',
             label: `Edit image: ${prompt.slice(0, 60)}`,

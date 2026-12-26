@@ -95,6 +95,38 @@ A load attempted while a conversation is running also keeps a **12% NPU margin**
 so the plugin refuses slightly early rather than winning the arithmetic and losing
 the model.
 
+### Suspend, run, resume
+
+Offline there is one NPU, so some pairs simply cannot coexist: a 48% chat model and
+a 63% image model do not fit together. Rather than let the device evict the chat
+model and never bring it back, the plugin performs the swap itself:
+
+1. **suspend** — stop the chat model deliberately, and say so;
+2. **run** — load the image model and generate;
+3. **resume** — unload the image model if room is needed, reload the chat model,
+   and verify it is actually running before the tool returns.
+
+Both steps appear in the tool result:
+
+```
+· Suspended orcarouter/Qwen4-35B-A3B-Uncensored — the model running this
+  conversation — to make room; it is restored when this finishes.
+· Reloaded orcarouter/Qwen4-35B-A3B-Uncensored for the conversation after the
+  image load.
+```
+
+Measured: suspend → 63% image model generated in 144 s → resume, with the device
+returned to exactly its prior state.
+
+Better still, this is often avoidable: with a conversation running, image models
+that *fit beside* its model are preferred, so a request that would have forced a
+63% model instead picks a 23% one and nothing is interrupted.
+
+**Image generation therefore runs inline while the chat model is on the device** —
+`background: true` cannot apply, because a background job would suspend the chat
+model exactly while the next reply is being generated. The cost is a blocking call
+of under a minute instead of a dead session.
+
 ## Looking before you leap
 
 `tiiny_activity` answers "what is the device doing, and who is doing it":

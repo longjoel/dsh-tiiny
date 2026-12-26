@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-12-26
+
+### Added
+
+- **Suspend, run, resume: the chat model comes back on its own.** Offline there is
+  one NPU, so a 48% chat model and a 63% image model cannot both stay. When an
+  image model will not fit beside the conversation's model, the plugin now
+  **suspends the chat model deliberately**, generates, and **reloads it before the
+  tool returns** — unloading the image model to make room when it must. Verified
+  on the device: chat suspended, 63% image model generated in 144 s, chat restored,
+  final state exactly as before.
+- **Fit-aware image model selection.** With a conversation running, candidates that
+  fit beside its model are preferred over larger ones that would force a swap; the
+  same request that used to pick a 63% model now picks a 23% one and never
+  interrupts the chat at all.
+- **Image generation runs inline while the conversation's model is on the device.**
+  A background job would suspend the chat model while the next reply is being
+  generated — which is precisely how a session used to die.
+
+### Fixed
+
+- **A lease write could fail the tool call.** Attribution is advisory; an
+  unwritable lease directory (a sandbox, a read-only profile) now degrades to no
+  leases instead of throwing `ENOENT` in the middle of an image generation.
+
 ## [0.26.0] - 2026-12-26
 
 ### Fixed
