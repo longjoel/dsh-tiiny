@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.36.2] - 2026-12-27
+
+### Fixed
+
+- **"Waiting on Tiiny" could not be collapsed.** The list rendered whenever more
+  than one job existed (`open || visible.length > 1`), so `Hide` did nothing and
+  three finished jobs filled the composer area permanently. The list now renders
+  only when asked; the header always carries `Details (n)` and `Clear`.
+- **Finished jobs never left the host's job map.** The sweep only removed a job
+  whose file had been delivered or was gone, and `markTiinyDelivered` was never
+  called — so every job with a saved file (video, music, 3D) stayed for the life of
+  the session. A finished job is now also dropped unconditionally after five
+  minutes.
+
+### Added
+
+- `npm run strip` renders the strip with the real component and asserts the
+  behaviour that broke: three finished jobs do not force the list open, `Details`
+  opens it, a running job shows without expanding, stale jobs render nothing.
+  Wired into CI, so the collapse cannot regress silently.
+
 ## [0.36.1] - 2026-12-27
 
 ### Fixed

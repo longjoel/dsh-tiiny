@@ -3673,9 +3673,13 @@ function startTiinyJob(ctx, exec, { kind, label, sessionId, work }) {
     // longer exists) and a short grace period has passed, so a burst of speech
     // does not fill the card with stale rows.
     const finishSweep = () => {
-      const gracePassed = Date.now() - entry.finishedAt > 30000
+      const age = Date.now() - entry.finishedAt
+      const gracePassed = age > 30000
       const fileGone = !entry.resultPath || !existsSync(entry.resultPath)
-      if (gracePassed && (entry.delivered || fileGone)) {
+      // Drop it once delivered or its file is gone, and unconditionally after
+      // five minutes: a saved video keeps its file, and that used to pin the row
+      // in the strip for the whole session.
+      if ((gracePassed && (entry.delivered || fileGone)) || age > 300000) {
         tiinyJobs.delete(entry.id)
         if (entry.previousId) tiinyJobs.delete(entry.previousId)
       } else {
@@ -4343,7 +4347,7 @@ function startSettingsJob(ctx, { kind, label, work }) {
     const sweep = () => {
       const gracePassed = Date.now() - entry.finishedAt > 30000
       const gone = !entry.resultPath || !existsSync(entry.resultPath)
-      if (gracePassed && (entry.delivered || gone)) { tiinyJobs.delete(entry.id) } else setTimeout(sweep, 15000)
+      if ((gracePassed && (entry.delivered || gone)) || Date.now() - entry.finishedAt > 300000) { tiinyJobs.delete(entry.id) } else setTimeout(sweep, 15000)
     }
     setTimeout(sweep, 30000)
   }
