@@ -36,6 +36,7 @@ Everything else works without it.
 | **Vectors** | `tiiny_embed` — embeddings plus cosine similarity, for search and dedupe |
 | **Device** | `tiiny_status`, `tiiny_models`, `tiiny_load`, `tiiny_unload`, `tiiny_wifi`, `tiiny_jobs`, `tiiny_activity`, `tiiny_capabilities` — and **device leases** so concurrent workspaces do not evict each other ([docs/SHARED-DEVICE.md](docs/SHARED-DEVICE.md)) |
 | **Media** | `media_trace`, `media_svg_render`, `media_svg_animate`, `media_keyframes`, `media_assemble` on the host |
+| **Modes** | **Tiiny Creative** agent preset — asks about taste before spending, prefers the device over other media plugins |
 | **Assets** | `tiiny_assets` — every file recorded with provenance, content-addressed, reviewable: approve, reject with a reason, import, prune ([details](#files-naming-and-the-asset-store)) |
 | **Previews** | every output opens in the document pane: **3D** `glb`, **video** `mp4`/`webm`/`mov`, **audio** `wav`/`mp3`/`flac`/`ogg`, **image** `svg`/`png`/`jpg`/`webp`, **text** `json`/`txt` |
 
@@ -582,6 +583,34 @@ row is read from the code, not from memory.
 
 The full per-tool reference — every parameter, type, deadline and return field,
 generated from the code — is [docs/TOOLS.md](docs/TOOLS.md).
+
+## Creative mode
+
+The plugin ships an agent preset, **Tiiny Creative** (`creative`), for sessions
+where the point is making something rather than fixing something. Pick it from the
+session's preset roster.
+
+It changes three things:
+
+**It asks about taste.** Mood, palette, lighting, framing, voice, pacing and
+material are the user's decisions, not the agent's. The mode tells the agent to
+offer two or three concrete options and ask which one — before spending on it, not
+after producing something to be rejected.
+
+**It prefers the device.** For anything visual or auditory it reaches for the
+`tiiny_*` tools before any other approach: no hand-written SVG when
+`tiiny_vectorize` or a render can make it, no describing an image it could
+generate, no other plugin's media tools or online service when the Tiiny can do
+the job. When the device genuinely cannot, it says so and explains the substitute.
+
+**It spends wisely.** A still costs seconds, a 5-second video costs minutes and
+most of the NPU, so it produces the smallest artifact that answers the question,
+previews it, and asks before scaling up — one variable at a time, so you can see
+what changed.
+
+The preset carries the usual workspace tools (shell, file read/write/search, jobs,
+questions, todos, `present`) plus this plugin, and compacts long sessions. It is
+declared in this plugin's bundle patch, so installing the plugin is all it takes.
 
 ## Files, naming and the asset store
 

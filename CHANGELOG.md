@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.36.0] - 2026-12-26
+
+### Added
+
+- **A `creative` agent preset — Tiiny Creative.** A conversation mode for making
+  things: it asks about taste (mood, palette, framing, voice, pacing) with concrete
+  options before spending on them, prefers the device's own tools over any other
+  media plugin or online service, and produces the smallest artifact that answers
+  the question before scaling up. Declared in the plugin's bundle patch, so
+  installing the plugin puts it in the roster.
+
+### Fixed
+
+- **`tiiny_transcribe` declared union types in its output schema**
+  (`['string','null']`, `['number','null']`), which the harness rejects: one type
+  per property only. The whole `tiiny` entry then failed to activate — applying the
+  bundle reported *"1 entry did not activate"*. Nullable fields are now simply
+  absent, and the check that walks every output schema for unions runs in CI.
+
 ## [0.35.0] - 2026-12-26
 
 ### Added
