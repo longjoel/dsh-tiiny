@@ -69,17 +69,20 @@ const exec = { agent: { id: 'cad-test' } }
 const glb = join(work, 'parts/bracket.glb')
 const step = join(work, 'parts/bracket.step')
 const png = join(work, 'parts/bracket.png')
+// tiiny_cad returns { text, files }; these assertions read the text.
+const textOf = (result) => (typeof result === 'string' ? result : String(result?.text ?? ''))
 const first = await cad.execute({
   code: 'bracket = box(60, 40, 10) | bevel(top_rim, 1.5) | shell(2.5, open_top=true) | cut(cyl(3.2, 40), at=[(-18, -10, 0), (18, -10, 0), (-18, 10, 0), (18, 10, 0)])\nunits("mm")',
   out: [glb, step, png],
   size: 128,
   view: 'iso',
 }, exec)
-assert('eval reports the part', first.includes('bracket'))
+assert('eval reports the part', textOf(first).includes('bracket'))
 assert('GLB written', existsSync(glb) && readFileSync(glb).subarray(0, 4).toString() === 'glTF')
 assert('STEP written', existsSync(step) && readFileSync(step, 'utf8').includes('ISO-10303-21'))
+assert('exports are reported as files', Array.isArray(first?.files) && first.files.length === 3, JSON.stringify(first?.files ?? null))
 assert('PNG written', existsSync(png) && readFileSync(png).subarray(1, 4).toString() === 'PNG')
-assert('export receipt names the path', first.includes(glb))
+assert('export receipt names the path', textOf(first).includes(glb))
 
 // --- strict mode rejects, and rolls back ------------------------------------
 let rejected = false
@@ -92,24 +95,24 @@ assert('strict rollback surfaces as an error', rejected)
 
 // --- the scene persists between calls --------------------------------------
 const second = await cad.execute({ code: 'boss = cyl(2, 6) | move(0, 0, 8)' }, exec)
-assert('second call sees the first part', second.includes('bracket') && second.includes('boss'))
+assert('second call sees the first part', textOf(second).includes('bracket') && textOf(second).includes('boss'))
 
 // --- snapshots --------------------------------------------------------------
 const checkpoint = await cad.execute({ action: 'checkpoint', tag: 'before-boss' }, exec)
-assert('checkpoint reports the label', checkpoint.includes('before-boss'))
+assert('checkpoint reports the label', textOf(checkpoint).includes('before-boss'))
 await cad.execute({ action: 'undo' }, exec)
 const afterUndo = await cad.execute({ code: 'probe = box(1, 1, 1)' }, exec)
-assert('undo removed the later part', !afterUndo.includes('boss'))
+assert('undo removed the later part', !textOf(afterUndo).includes('boss'))
 
 // --- inspect reports stay compact ------------------------------------------
 const features = await inspect.execute({ part: 'bracket' }, exec)
 assert('features name the four bores', (features.match(/bore axis=\+z r=3\.200/g) ?? []).length === 4)
 assert('features stay textual, not JSON', !features.trimStart().startsWith('{'))
-assert('features report wall thickness', features.includes('wall_med='))
+assert('features report wall thickness', textOf(features).includes('wall_med='))
 const lint = await inspect.execute({ lint: true }, exec)
-assert('lint reports clean geometry', lint.includes('0 findings'))
+assert('lint reports clean geometry', textOf(lint).includes('0 findings'))
 const scene = await inspect.execute({}, exec)
-assert('scene invariants list the part', scene.includes('bracket'))
+assert('scene invariants list the part', textOf(scene).includes('bracket'))
 assert('language reference is served', (await inspect.execute({ spec: true }, exec)).includes('Sculta-Pipe'))
 
 // --- tool-level validation --------------------------------------------------
@@ -128,7 +131,7 @@ assert('code is required for action=eval', missingCode)
 const examplePath = join(ROOT, 'examples/fantasy-sword-and-shield.sculta')
 if (existsSync(examplePath)) {
   const example = readFileSync(examplePath, 'utf8')
-  const built = await cad.execute({ code: example, unit: 'cm' }, exec)
+  const built = textOf(await cad.execute({ code: example, unit: 'cm' }, exec))
   assert('example builds', /- sword:/.test(built) && /- shield:/.test(built), built.split('\n')[0])
   // The scene persists across calls in one session, so count these two parts
   // rather than the scene total.

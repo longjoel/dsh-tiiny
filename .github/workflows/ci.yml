@@ -50,6 +50,9 @@ jobs:
       # lie about what an agent actually sees.
       - name: Tool reference is current
         run: npm run docs:check
+      # Every document preview the client registers must have a pane body.
+      - name: Preview wiring
+        run: npm run previews
       # Request shapes only — no device in CI. Live firmware behaviour is
       # `npm run drift` on a machine with a Tiiny attached.
       - name: Request-shape drift check

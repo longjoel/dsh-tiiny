@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.0] - 2026-12-26
+
+### Added
+
+- **Three new document previews**, so every kind of output a tool produces can be
+  opened in the right-hand pane:
+  - **audio** (`wav`, `mp3`, `flac`, `ogg`, `oga`, `m4a`) — a song from `tiiny_music`
+    or speech from `tiiny_speech` plays with duration and size instead of being a
+    path in a tool result. The README had claimed this since 0.13; it is true now.
+  - **image** (`svg`, `png`, `jpg`, `jpeg`, `webp`, `gif`, `avif`) — renders,
+    vectorizations and CAD views.
+  - **text** (`json`, `txt`, `log`) — embedding vectors and transcripts.
+- `tiiny_cad` now returns the files it exported (`files[]`) and points its preview
+  at the most viewable one, so a CAD `.glb` opens in the same 3D viewer as a
+  generated mesh. `tiiny_vectorize`, `tiiny_embed` and `tiiny_transcribe` gained
+  preview hooks.
+
+### Fixed
+
+- **`npm run previews`** fails if a preview is registered without a pane body —
+  the failure mode where the sidebar tab opens empty. Wired into CI.
+
 ## [0.33.0] - 2026-12-26
 
 ### Added

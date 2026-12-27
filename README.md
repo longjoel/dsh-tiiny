@@ -278,20 +278,28 @@ The plugin's client bundle additionally registers conversation tool views and
 a turn-tail gallery for the image tools (image, prompt, model, path, notes;
 click for full size) for tabs running the current bundle.
 
-## File previews (3D and video)
+## File previews
 
-`.mp4`, `.m4v`, `.webm`, `.mov`, and `.ogv` open in the right-Sidebar document
-preview as a native video player with transport controls, duration and size.
-`.wav`, `.mp3`, `.flac`, and `.ogg` play the same way in the audio player, which
-also answers `GET /tiiny/api/files?path=…` for the saved-voice files that live
-outside the conversation's workspace.
-The renderer registers through `ctx.documentPreviews` (`bytes-complete`,
-`extension` band) and plays the complete bytes from a Blob URL, revoking it on
-unmount.
+Everything the tools produce opens in the right-side document pane. Five preview
+types are registered by the plugin:
 
-Media results in the conversation (`media_assemble`, `media_svg_animate`,
-`media_keyframes`) render a compact card with the path and an **Open preview**
-button that opens the same pane.
+| Type | Extensions | What you get |
+| --- | --- | --- |
+| 3D model | `glb` | interactive viewer: drag to orbit, wheel to zoom, auto-rotate, triangle count |
+| Video | `mp4`, `m4v`, `webm`, `mov`, `ogv` | native player with transport controls, duration and size |
+| Audio | `wav`, `mp3`, `flac`, `ogg`, `oga`, `m4a` | native player, duration and size — songs, speech, saved voice references |
+| Image | `svg`, `png`, `jpg`, `jpeg`, `webp`, `gif`, `avif` | the render, the vectorization or the CAD view, scaled to the pane |
+| Text | `json`, `txt`, `log` | monospace, wrapped, truncated at 200 KB — embedding vectors, transcripts |
+
+Each registers through `ctx.documentPreviews` (`bytes-complete`, `extension`
+band) and reads from a Blob URL revoked on unmount. `npm run previews` fails if a
+preview is declared without a pane body — the failure mode where the tab opens
+empty.
+
+Sixteen of the twenty-seven tools return a file and carry a `presentationMeta`
+path, so their result card offers **Open preview**; the rest return text, which
+the conversation already renders. A CAD `.glb` opens in the same viewer as a
+generated mesh, and a finished song plays without leaving the pane.
 
 ## 3D preview
 

@@ -4347,6 +4347,7 @@ export function apply(ctx, config = {}) {
         },
       },
       render: (_args, value) => [{ type: 'text', text: value.text ? `${value.text}${value.path ? `\n\n(saved to ${value.path})` : ''}` : '(no speech detected)' }],
+      presentationMeta: (_args, value) => (value.path ? { path: value.path } : {}),
     },
     async execute(args, exec) {
       if (!exec.agent) throw new Error('The Tiiny transcription tool requires an agent session.')
@@ -4411,6 +4412,7 @@ export function apply(ctx, config = {}) {
         }
         return [{ type: 'text', text: lines.join('\n') }]
       },
+      presentationMeta: (_args, value) => (value.path ? { path: value.path } : {}),
     },
     async execute(args, exec) {
       const texts = (Array.isArray(args.texts) ? args.texts : []).map((t) => String(t ?? ''))
@@ -4469,6 +4471,7 @@ export function apply(ctx, config = {}) {
         properties: { path: { type: 'string' }, model: { type: 'string' }, bytes: { type: 'integer' }, seconds: { type: 'number' }, notes: { type: 'array', items: { type: 'string' } } },
       },
       render: (_args, value) => [{ type: 'text', text: `SVG saved: ${value.path} (${value.bytes} bytes in ${value.seconds}s with ${String(value.model).split('/').pop()})` }],
+      presentationMeta: (_args, value) => (value.path ? { path: value.path } : {}),
     },
     async execute(args, exec) {
       if (!exec.agent) throw new Error('The Tiiny vectorize tool requires an agent session.')
@@ -4845,6 +4848,20 @@ export function apply(ctx, config = {}) {
       unit: { type: 'string', enum: ['m', 'cm', 'mm', 'um', 'in', 'ft'], description: 'Model unit; defaults to metres.' },
       strict: { type: 'boolean', description: 'Roll back when the manifold checks fail. Defaults to true.' },
     }),
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false, required: ['text'],
+        properties: { text: { type: 'string' }, files: { type: 'array', items: { type: 'string' } } },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+      // A CAD export is a .glb, a .png or an .svg depending on what was asked for;
+      // point the preview at the most viewable one so the pane can open it.
+      presentationMeta: (_args, value) => {
+        const files = Array.isArray(value && value.files) ? value.files : []
+        const preferred = files.find((f) => /\.glb$/i.test(f)) ?? files.find((f) => /\.png$/i.test(f)) ?? files.find((f) => /\.svg$/i.test(f))
+        return preferred ? { path: preferred } : {}
+      },
+    },
     async execute(args, exec) {
       const session = await cadSessionFor(exec)
       const action = args.action ?? 'eval'
@@ -4865,10 +4882,13 @@ export function apply(ctx, config = {}) {
       const size = Number.isInteger(args.size) && args.size > 0 ? args.size : undefined
       const view = args.view === undefined ? undefined : String(args.view)
       const scene = args.scene === true
+      const files = []
       for (const target of Array.isArray(args.out) ? args.out : []) {
-        lines.push(`exported ${writeCadExport(session, String(target), { part, size, view, scene })}`)
+        const written = writeCadExport(session, String(target), { part, size, view, scene })
+        lines.push(`exported ${written}`)
+        files.push(String(written))
       }
-      return lines.join('\n')
+      return { text: lines.join('\n'), files }
     },
   }))
 

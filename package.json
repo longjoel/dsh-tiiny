@@ -1,6 +1,6 @@
 {
   "name": "dsh-tiiny",
-  "version": "0.33.0",
+  "version": "0.34.0",
   "description": "Manage a Tiiny Pocket device from DeepSeek Harness: status, models, image/3D/voice generation, and a Settings panel.",
   "type": "module",
   "main": "index.js",
@@ -77,7 +77,7 @@
     "routes": "node test/routes.mjs",
     "drift": "node test/drift-check.mjs",
     "drift:offline": "node test/drift-check.mjs --offline",
-    "check": "npm run lint && npm run routes && npm run inbox && npm run cad && npm run video && npm run lease && npm run capabilities && npm run docs:check && npm run drift:offline",
+    "check": "npm run lint && npm run routes && npm run inbox && npm run cad && npm run video && npm run lease && npm run capabilities && npm run previews && npm run docs:check && npm run drift:offline",
     "inbox": "node test/inbox.mjs",
     "cad": "node test/cad.mjs",
     "video": "node test/video.mjs",
@@ -85,7 +85,8 @@
     "bench": "node scripts/bench.mjs",
     "capabilities": "node test/capabilities.mjs",
     "docs": "node scripts/tools-doc.mjs",
-    "docs:check": "node scripts/tools-doc.mjs --check"
+    "docs:check": "node scripts/tools-doc.mjs --check",
+    "previews": "node test/previews.mjs"
   },
   "devDependencies": {
     "sculta-3d": "^0.4.6"

@@ -330,6 +330,8 @@ Model a 3D part locally with Sculta-Pipe; no device and no GPU involved. code is
 | `unit` | enum: m \| cm \| mm \| um \| in \| ft | no | Model unit; defaults to metres. |
 | `strict` | boolean | no | Roll back when the manifold checks fail. Defaults to true. |
 
+Returns: `text`, `files`.
+
 ### `tiiny_cad_inspect`
 
 Inspect the local Sculta CAD scene: geometric facts for one part (planes, bores, symmetry, wall thickness), the craftsmanship lint with its assembly contact graph, the scene invariants, or a Sculta-Pipe language reference. With no arguments it reports the whole scene.
