@@ -1738,11 +1738,11 @@ async function runImageTo3D(config, { image, mediaType, name, quality, signal, o
  * Text (and optionally a start image) to video through the hub's video job API:
  * `POST /v1/videos {prompt, model?}` to queue, `GET /v1/videos/<id>` to poll.
  *
- * UNVERIFIED: MiniMax-H3-Turbo needs 49% of the NPU and could not be loaded
- * alongside the models already in use when this was written, so the response
- * shape below comes from the endpoint's own errors and OpenAI conventions, not
- * from a completed generation. The tool reports exactly what it received if the
- * poll or the download does not match, rather than guessing silently.
+ * Verified on firmware 0.1.62/0.1.64 against completed generations: the queue,
+ * the poll, `progress` 0-100, the MP4 at `/v1/videos/<id>/content`, and
+ * conditioning via the multipart field `input_reference` (which works only on the
+ * 1344x768 canvas). The tool still reports exactly what it received if a poll or
+ * download does not match, rather than guessing silently.
  */
 // Measured on firmware 0.1.62, both rendering 5 s with audio: LTX-2.5-distilled
 // took 139 s at 768x512 and 480 s at 1344x768 (46% NPU, loads in 11 s), while
@@ -1916,12 +1916,12 @@ async function fetchVideoBytes(config, id, job, signal) {
 /**
  * Music generation on a running music model.
  *
- * UNVERIFIED: the device exposes no music route on the hub, the agents service
- * reports only TTS, and the model's instance port refused connections from the
- * machine this was written on, so the request shape below has not been observed
- * against a completed generation. Rather than hard-code one guess, the tool
- * tries the endpoints a music runtime plausibly serves, uses the first that
- * answers, and reports which one worked so the next revision can target it.
+ * No generation has ever completed here. On 0.1.62 the hub had no music route at
+ * all; on 0.1.64 `/v1/music`, `/v1/music/generations` and `/v1/audio/generations`
+ * exist but answer "No model serving music is loaded" even with a music model
+ * running, and the installed `ACE-Music-V1-Flash` cannot launch (`status: error`).
+ * Rather than hard-code one guess, the tool tries the endpoints a music runtime
+ * plausibly serves, uses the first that answers, and reports which one worked.
  */
 const MUSIC_ENDPOINTS = ['/v1/audio/generations', '/v1/audio/music', '/v1/music/generations', '/v1/audio/speech']
 
@@ -4869,8 +4869,8 @@ export function apply(ctx, config = {}) {
       name: 'tiiny_music',
       timeoutMs: 1800000,
       description: 'Generate music or a song on a running music model (for example m-a-p/YuE2-3B). '
-        + 'UNVERIFIED on this firmware: the device exposes no music route through its hub and the model instance refused connections where this was written, '
-        + 'so the tool tries the endpoints a music runtime plausibly serves and reports which one answered. If it fails, the error lists every attempt.',
+        + 'No music generation has completed on this firmware: 0.1.64 exposes /v1/music and /v1/music/generations but answers "No model serving music is loaded" '
+        + 'even with a music model running. The tool tries the endpoints a music runtime plausibly serves and reports which one answered; if it fails, the error lists every attempt.',
       parameters: params({
         prompt: { type: 'string', description: 'Style and mood, e.g. "warm acoustic guitar, gentle rain, contemplative".' },
         lyrics: { type: 'string', description: 'Optional lyrics or a vocal description, if the model takes them.' },

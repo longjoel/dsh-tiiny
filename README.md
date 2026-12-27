@@ -550,7 +550,7 @@ Tiiny Pocket**.
 | `tiiny_image_to_3d` | Image → textured GLB mesh via Hunyuan3D-2.1 (shape → texture → export) |
 | `tiiny_text_to_3d` | Prompt → textured GLB, by rendering the prompt first (this device has no text-to-3D model) |
 | `tiiny_text_to_video` | Prompt (+ optional start frame) → 5 s `.mp4`. **Recommends `Lightricks/LTX-2.5-distilled`** — 139 s text-only, 480 s conditioned at 1344x768. A start frame forces 1344x768 and durations other than 5 s are refused; see [docs/VIDEO-NOTES.md](docs/VIDEO-NOTES.md) |
-| `tiiny_music` | Music or a song on a running music model; **unverified** — it reports which endpoint answered |
+| `tiiny_music` | Music or a song on a running music model. **No generation has completed on this firmware** — 0.1.64 exposes `/v1/music` but answers "no model serving music" even with one running; the tool reports which endpoint it tried |
 | `media_trace` | Raster → clean SVG (color via vtracer, mono via potrace) |
 | `media_svg_render` | Inline SVG text or `.svg` file → PNG at any width |
 | `media_svg_animate` | Per-element keyframe tracks + draw-on → animated SVG **and** GIF/MP4 |
