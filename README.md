@@ -661,6 +661,18 @@ distinct file once, and `.tiiny-assets/<sha256>.json` holds the provenance: kind
 model, prompt, parameters, every path that used it, and the review decision. Two
 identical renders cost one file.
 
+**Files from before the store can be adopted.** Workspaces that already hold
+hundreds of renders can be indexed without moving or duplicating anything:
+
+```sh
+tiiny_assets action=adopt                    # dry run: what is not indexed yet
+tiiny_assets action=adopt dry_run=false      # link them
+```
+
+Adoption records where each file lives and what kind it is; the prompt is unknown,
+which is the truth for files made before the store existed. Nothing is copied, so a
+workspace of a thousand renders costs no extra disk.
+
 **Nothing is invented twice.** The record is what makes curation possible:
 
 ```sh

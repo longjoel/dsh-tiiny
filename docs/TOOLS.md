@@ -99,7 +99,8 @@ Curate what this workspace has generated: list the asset store, inspect one, app
 
 | Parameter | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `action` | enum: list \| show \| approve \| reject \| import \| prune | no | What to do. Default: list. |
+| `action` | enum: list \| show \| approve \| reject \| import \| prune \| adopt | no | What to do. Default: list. adopt indexes media this workspace already contains from before the store existed. |
+| `dry_run` | boolean | no | For adopt: report what would be indexed without writing. Default true. |
 | `id` | string | no | Asset id, id prefix, or file name, for show/approve/reject/import. |
 | `reason` | string | no | Why it is being rejected, in the user's words. Stored with the asset. |
 | `path` | string | no | Destination inside the workspace for action=import. |

@@ -149,6 +149,80 @@ function findAsset(cwd, query) {
     ?? null
 }
 
+const ADOPTABLE = { '.png': 'image', '.jpg': 'image', '.jpeg': 'image', '.webp': 'image', '.gif': 'image', '.svg': 'svg', '.mp4': 'video', '.webm': 'video', '.mov': 'video', '.wav': 'music', '.mp3': 'music', '.flac': 'music', '.glb': '3d', '.stl': '3d' }
+
+/**
+ * Index media that was produced before the store existed.
+ *
+ * Files made by an older version have no provenance, but they can still be
+ * listed, rejected and pruned. Adoption records them **without copying bytes**: a
+ * linked record points at the file where it already lives, so adopting a workspace
+ * of a thousand renders does not double its disk use.
+ */
+function adoptAssets(cwd, { dryRun = true, limit = 500, kind = null } = {}) {
+  const known = new Set(listAssets(cwd).map((record) => record.workspacePath))
+  const found = []
+  const walk = (dir, depth) => {
+    if (depth > 4) return
+    let names = []
+    try { names = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const entry of names) {
+      if (found.length >= limit) return
+      if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'docs') continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) { walk(full, depth + 1); continue }
+      const extension = extname(entry.name).toLowerCase()
+      const inferred = ADOPTABLE[extension]
+      if (!inferred || (kind && inferred !== kind)) continue
+      const path = relative(cwd, full)
+      if (known.has(path)) continue
+      found.push({ path: full, relativePath: path, kind: inferred })
+    }
+  }
+  walk(cwd, 0)
+
+  if (dryRun) {
+    const bytes = found.reduce((sum, item) => { try { return sum + readFileSync(item.path).length } catch { return sum } }, 0)
+    return { dryRun: true, candidates: found.length, bytes, sample: found.slice(0, 12).map((item) => item.relativePath) }
+  }
+
+  const root = assetRoot(cwd)
+  mkdirSync(root, { recursive: true })
+  let adopted = 0
+  let duplicates = 0
+  let bytes = 0
+  for (const item of found) {
+    try {
+      const data = readFileSync(item.path)
+      const sha = createHash('sha256').update(data).digest('hex')
+      const metaPath = join(root, `${sha}.json`)
+      if (existsSync(metaPath)) { duplicates += 1; continue }
+      const record = {
+        id: sha,
+        kind: item.kind,
+        name: basename(item.path),
+        workspacePath: item.relativePath,
+        bytes: data.length,
+        mediaType: null,
+        model: null,
+        prompt: null,
+        params: null,
+        status: 'approved',
+        reason: null,
+        decidedBy: 'adopt',
+        decidedAt: new Date().toISOString(),
+        createdAt: new Date().toISOString(),
+        linked: true,
+        uses: [{ path: item.relativePath, at: new Date().toISOString(), prompt: null }],
+      }
+      writeFileSync(metaPath, JSON.stringify(record, null, 2))
+      adopted += 1
+      bytes += data.length
+    } catch { /* an unreadable file is skipped, not fatal */ }
+  }
+  return { dryRun: false, adopted, duplicates, bytes, candidates: found.length }
+}
+
 /** Approve or reject an asset, keeping the reason — that is the useful part. */
 function decideAsset(cwd, id, { status, reason = null, by = 'tool' }) {
   const record = findAsset(cwd, id)
@@ -4033,7 +4107,7 @@ export const __inboxTesting = { notifyBackgroundImage }
 
 export const __videoTesting = { runTextToVideo, VIDEO_PREFERENCE, rankVideoModels }
 
-export const __assetTesting = { recordAsset, listAssets, findAsset, decideAsset, materialiseAsset, artifactStem, assetRoot, ASSET_DIR }
+export const __assetTesting = { recordAsset, listAssets, findAsset, decideAsset, materialiseAsset, adoptAssets, artifactStem, assetRoot, ASSET_DIR }
 
 export const __threeDTesting = { hub3DStage, stageTolerant, artifactRef, pickArtifact, allowedList }
 
@@ -4444,7 +4518,8 @@ export function apply(ctx, config = {}) {
       + 'Every produced file is recorded under `.tiiny-assets/` with its model, prompt and parameters, content-addressed so identical bytes are stored once. '
       + 'Rejecting keeps the reason — that is what tells the next run what to change — and the workspace copy stays untouched unless you prune.',
     parameters: params({
-      action: { type: 'string', enum: ['list', 'show', 'approve', 'reject', 'import', 'prune'], description: 'What to do. Default: list.' },
+      action: { type: 'string', enum: ['list', 'show', 'approve', 'reject', 'import', 'prune', 'adopt'], description: 'What to do. Default: list. adopt indexes media this workspace already contains from before the store existed.' },
+      dry_run: { type: 'boolean', description: 'For adopt: report what would be indexed without writing. Default true.' },
       id: { type: 'string', description: 'Asset id, id prefix, or file name, for show/approve/reject/import.' },
       reason: { type: 'string', description: 'Why it is being rejected, in the user\'s words. Stored with the asset.' },
       path: { type: 'string', description: 'Destination inside the workspace for action=import.' },
@@ -4470,6 +4545,23 @@ export function apply(ctx, config = {}) {
         return {
           text: [`${records.length} asset(s), ${(total / 2 ** 20).toFixed(1)} MiB on disk — ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(', ')}`, '', ...records.slice(0, 50).map(describe)].join('\n'),
           assets: records.length,
+        }
+      }
+      if (action === 'adopt') {
+        const result = adoptAssets(cwd, { dryRun: args.dry_run !== false, limit: 500, kind: args.kind ?? null })
+        if (result.dryRun) {
+          return {
+            text: [
+              `${result.candidates} file(s) in this workspace are not in the asset store (${(result.bytes / 2 ** 20).toFixed(1)} MiB).`,
+              result.sample.length ? 'First few:\n' + result.sample.map((p) => '  ' + p).join('\n') : '',
+              '',
+              'Call again with dry_run=false to index them. Adoption records where each file lives without copying it, so it costs no extra disk.',
+            ].filter(Boolean).join('\n'),
+          }
+        }
+        return {
+          text: `Adopted ${result.adopted} file(s) (${(result.bytes / 2 ** 20).toFixed(1)} MiB), ${result.duplicates} already known. `
+            + 'They are listed with kind and path; provenance says the prompt is unknown, which is the truth for files made before the store existed.',
         }
       }
       if (action === 'prune') {
@@ -4511,7 +4603,16 @@ export function apply(ctx, config = {}) {
       if (action === 'import') {
         if (!args.path) throw new Error('action=import needs a path inside the workspace.')
         if (record.status === 'rejected') throw new Error(`${record.name} was rejected${record.reason ? ` (${record.reason})` : ''}; approve it before importing.`)
-        const target = materialiseAsset(cwd, record, String(args.path))
+        const target = record.linked
+          ? (() => {
+            const source = resolve(cwd, record.workspacePath)
+            if (!existsSync(source)) throw new Error(`${record.name} has moved or been deleted; nothing to copy.`)
+            const absolute = resolve(cwd, String(args.path))
+            mkdirSync(dirname(absolute), { recursive: true })
+            copyFileSync(source, absolute)
+            return absolute
+          })()
+          : materialiseAsset(cwd, record, String(args.path))
         return { text: `Copied ${record.name} to ${relative(cwd, target)}`, path: target }
       }
       throw new Error(`Unknown action "${action}".`)
