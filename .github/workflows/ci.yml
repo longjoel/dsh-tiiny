@@ -53,6 +53,9 @@ jobs:
       # Every document preview the client registers must have a pane body.
       - name: Preview wiring
         run: npm run previews
+      # Asset naming, dedupe, decisions and materialisation, with no device.
+      - name: Asset store
+        run: npm run assets
       # Request shapes only — no device in CI. Live firmware behaviour is
       # `npm run drift` on a machine with a Tiiny attached.
       - name: Request-shape drift check

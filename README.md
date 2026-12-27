@@ -1,9 +1,14 @@
 # dsh-tiiny
 
-**Eighteen agent tools for a Tiiny Pocket, wired into DeepSeek Harness.**
-Describe a voice and keep it. Generate and edit images on the NPU. Turn a
-picture into a 3D model. Build a video from stills, SVG, or keyframes. All of it
-runs on the device: no API keys, no per-token bill.
+**Twenty-eight agent tools for a Tiiny Pocket, wired into DeepSeek Harness.**
+Describe a voice and keep it. Generate and edit images on the NPU. Turn a picture
+into a 3D model, a song into a file, an image into an SVG. All of it runs on the
+device: no API keys, no per-token bill.
+
+**Everything it produces opens in the harness's document pane**: a `.glb` in an
+interactive 3D viewer (orbit, zoom, triangle count), `.mp4` and `.wav`/`.mp3` with
+players, `.svg`/`.png` as images, `.json`/`.txt` as text. Nothing a tool writes is
+just a path in a result — see [File previews](#file-previews).
 
 This is a plugin, not a standalone app: it gives [DeepSeek Harness](https://github.com/deepseek-ai)
 the tools and a Settings page to drive one Tiiny Pocket device — models,
@@ -31,6 +36,8 @@ Everything else works without it.
 | **Vectors** | `tiiny_embed` — embeddings plus cosine similarity, for search and dedupe |
 | **Device** | `tiiny_status`, `tiiny_models`, `tiiny_load`, `tiiny_unload`, `tiiny_wifi`, `tiiny_jobs`, `tiiny_activity`, `tiiny_capabilities` — and **device leases** so concurrent workspaces do not evict each other ([docs/SHARED-DEVICE.md](docs/SHARED-DEVICE.md)) |
 | **Media** | `media_trace`, `media_svg_render`, `media_svg_animate`, `media_keyframes`, `media_assemble` on the host |
+| **Assets** | `tiiny_assets` — every file recorded with provenance, content-addressed, reviewable: approve, reject with a reason, import, prune ([details](#files-naming-and-the-asset-store)) |
+| **Previews** | every output opens in the document pane: **3D** `glb`, **video** `mp4`/`webm`/`mov`, **audio** `wav`/`mp3`/`flac`/`ogg`, **image** `svg`/`png`/`jpg`/`webp`, **text** `json`/`txt` |
 
 Long jobs register with the harness job registry, so they show up in the Jobs
 list with stop and completion notices. Because the Tiiny is a shared device,
@@ -575,6 +582,40 @@ row is read from the code, not from memory.
 
 The full per-tool reference — every parameter, type, deadline and return field,
 generated from the code — is [docs/TOOLS.md](docs/TOOLS.md).
+
+## Files, naming and the asset store
+
+Every produced file is recorded in the workspace under `.tiiny-assets/`, and
+default names say what they are.
+
+**Names are semantic and stable.** `tiiny-image-2026-12-26T21-04-11-330Z.png`
+became `brass-desk-lamp-green-shade-3f9a2c.png`: a prompt slug plus a short hash of
+the model and parameters. Re-running the same prompt overwrites its own file
+instead of adding another timestamp.
+
+**Bytes are content-addressed.** `.tiiny-assets/blobs/<sha256>.<ext>` holds each
+distinct file once, and `.tiiny-assets/<sha256>.json` holds the provenance: kind,
+model, prompt, parameters, every path that used it, and the review decision. Two
+identical renders cost one file.
+
+**Nothing is invented twice.** The record is what makes curation possible:
+
+```sh
+tiiny_assets action=list                      # what is here, with status and age
+tiiny_assets action=show id=3f9a2c            # provenance for one asset
+tiiny_assets action=reject id=3f9a2c reason="shade is the wrong green"
+tiiny_assets action=import id=3f9a2c path=assets/lamp.png
+tiiny_assets action=prune older_than_days=7   # rejected assets only
+```
+
+A rejection **requires a reason**, and it is kept next to the asset — the next
+generation can read *why* rather than guess, and `prune` only ever removes
+rejected assets. An imported asset must be approved first.
+
+Generating still writes into the workspace immediately (`auto`), because the
+common loop — image → 3D → video — should not need a click per step. Curation is
+post-hoc: reject what is wrong, keep the reason, prune what is stale. The store is
+per workspace, so a project is self-contained and portable.
 
 ## Benchmarks
 

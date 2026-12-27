@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.35.0] - 2026-12-26
+
+### Added
+
+- **A per-workspace asset store.** Every produced file is recorded under
+  `.tiiny-assets/`: the bytes content-addressed in `blobs/<sha256>.<ext>`, and the
+  provenance in `<sha256>.json` — kind, model, prompt, parameters, every path that
+  used it, and the review decision. Identical bytes are stored once.
+- **Semantic, stable file names.** `tiiny-image-2026-12-26T21-04-11-330Z.png`
+  becomes `brass-desk-lamp-green-shade-3f9a2c.png`: a prompt slug plus a short hash
+  of the model and parameters, so re-running the same prompt overwrites its own
+  file rather than adding another timestamp.
+- **`tiiny_assets`** — list, show, approve, reject, import, prune. A rejection
+  **requires a reason** and keeps it beside the asset, which is the part that tells
+  the next generation what to change; `prune` only ever removes rejected assets,
+  and an asset must be approved before it can be imported.
+- `npm run assets` — 14 device-free checks over naming, dedupe, decisions and
+  materialisation, in CI.
+
+### Measured, before building it
+
+The five workspaces on this machine hold **1,775 media files**, 1,066 of them in
+one project, nearly all named with a timestamp. That is the problem this addresses.
+
 ## [0.34.0] - 2026-12-26
 
 ### Added

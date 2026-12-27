@@ -29,6 +29,7 @@ mod.apply(node, {})
 
 const GROUPS = [
   ['Device', /^tiiny_(status|models|load|unload|jobs|activity|capabilities|wifi)$/],
+  ['Assets', /^tiiny_assets$/],
   ['Images', /^tiiny_image_(generate|edit)$/],
   ['3D', /^tiiny_(image_to_3d|text_to_3d)$/],
   ['Video', /^tiiny_text_to_video$/],

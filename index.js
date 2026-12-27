@@ -9,10 +9,10 @@
  * @module dsh-tiiny
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { request as httpRequest } from 'node:http'
@@ -25,6 +25,150 @@ export const name = 'tiiny'
 export const inject = ['tools', 'credentials']
 
 const TIINY_CONFIG = join(homedir(), '.local', 'tiiny', 'config.json')
+// ---------------------------------------------------------------------------
+// Asset store: every file a tool produces, named and remembered
+// ---------------------------------------------------------------------------
+//
+// Generation used to drop `tiiny-image-2026-12-26T21-04-11-330Z.png` into whatever
+// directory the agent was in, with nothing to say where it came from, nothing to
+// dedupe it against the next run, and no record of whether it was any good.
+//
+// Each workspace now keeps `.tiiny-assets/`:
+//   blobs/<sha256>.<ext>   the bytes, content-addressed, so a re-run costs one file
+//   <sha256>.json          provenance: kind, model, prompt, parameters, decisions
+//
+// Default file names are semantic (`brass-desk-lamp-3f9a2c.png`): a prompt slug
+// plus a short hash of the inputs, so re-running the same prompt overwrites its
+// own file instead of adding another. Assets are copied into the workspace on
+// creation (the default), and the record is what makes "reject this and remember
+// why" or "pull that lamp into the other project" possible later.
+
+const ASSET_DIR = '.tiiny-assets'
+
+function assetRoot(cwd) {
+  return join(cwd, ASSET_DIR)
+}
+
+/** A readable, stable file stem: prompt slug plus a short hash of the inputs. */
+function artifactStem({ prompt = '', model = null, params = {} }) {
+  const slug = String(prompt)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .split('-')
+    .slice(0, 8)
+    .join('-')
+    .slice(0, 48)
+  const fingerprint = createHash('sha256')
+    .update(JSON.stringify({ model, prompt, params }))
+    .digest('hex')
+    .slice(0, 6)
+  return slug ? `${slug}-${fingerprint}` : `tiiny-${fingerprint}`
+}
+
+/** Extension for a media type, used when a tool did not choose a name. */
+function extensionForMediaType(mediaType, fallback = '.bin') {
+  const map = {
+    'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
+    'video/mp4': '.mp4', 'video/webm': '.webm', 'audio/wav': '.wav', 'audio/mpeg': '.mp3',
+    'audio/flac': '.flac', 'audio/ogg': '.ogg', 'model/gltf-binary': '.glb', 'image/svg+xml': '.svg',
+  }
+  return map[String(mediaType ?? '').split(';')[0]] ?? fallback
+}
+
+/**
+ * Record a produced file as an asset: copy the bytes into the content-addressed
+ * blob store and write its provenance. Returns the asset id (its sha256) and
+ * whether those exact bytes were already known here.
+ */
+function recordAsset(cwd, { path, kind, model = null, prompt = null, params = null, mediaType = null, status = 'approved' }) {
+  try {
+    if (!cwd || !path || !existsSync(path)) return null
+    const bytes = readFileSync(path)
+    const sha = createHash('sha256').update(bytes).digest('hex')
+    const root = assetRoot(cwd)
+    const extension = extname(path) || extensionForMediaType(mediaType)
+    const blobPath = join(root, 'blobs', `${sha}${extension}`)
+    const metaPath = join(root, `${sha}.json`)
+    mkdirSync(dirname(blobPath), { recursive: true })
+    const duplicate = existsSync(blobPath)
+    if (!duplicate) writeFileSync(blobPath, bytes)
+    const previous = duplicate && existsSync(metaPath) ? safeJson(metaPath) : null
+    const record = {
+      id: sha,
+      kind: kind ?? previous?.kind ?? 'file',
+      name: basename(path),
+      workspacePath: relative(cwd, path),
+      bytes: bytes.length,
+      mediaType: mediaType ?? previous?.mediaType ?? null,
+      model: model ?? previous?.model ?? null,
+      prompt: prompt ?? previous?.prompt ?? null,
+      params: params ?? previous?.params ?? null,
+      status: previous?.status ?? status,
+      reason: previous?.reason ?? null,
+      decidedBy: previous?.decidedBy ?? null,
+      createdAt: previous?.createdAt ?? new Date().toISOString(),
+      uses: [...(previous?.uses ?? []), { path: relative(cwd, path), at: new Date().toISOString(), prompt }].slice(-20),
+    }
+    writeFileSync(metaPath, JSON.stringify(record, null, 2))
+    return { id: sha, duplicate, blobPath, name: basename(path), record }
+  } catch {
+    // Asset bookkeeping must never fail the tool call that produced the file.
+    return null
+  }
+}
+
+function safeJson(path) {
+  try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
+}
+
+/** Every recorded asset in this workspace, newest first. */
+function listAssets(cwd, { kind = null, status = null } = {}) {
+  const root = assetRoot(cwd)
+  let names = []
+  try { names = readdirSync(root).filter((name) => name.endsWith('.json')) } catch { return [] }
+  const records = []
+  for (const name of names) {
+    const record = safeJson(join(root, name))
+    if (!record?.id) continue
+    if (kind && record.kind !== kind) continue
+    if (status && record.status !== status) continue
+    records.push(record)
+  }
+  return records.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+}
+
+/** Find one asset by id, or by a unique prefix / file name. */
+function findAsset(cwd, query) {
+  const wanted = String(query ?? '').trim().toLowerCase()
+  if (!wanted) return null
+  const all = listAssets(cwd)
+  return all.find((record) => record.id.startsWith(wanted))
+    ?? all.find((record) => String(record.name).toLowerCase() === wanted)
+    ?? all.find((record) => String(record.name).toLowerCase().includes(wanted))
+    ?? null
+}
+
+/** Approve or reject an asset, keeping the reason — that is the useful part. */
+function decideAsset(cwd, id, { status, reason = null, by = 'tool' }) {
+  const record = findAsset(cwd, id)
+  if (!record) return null
+  const metaPath = join(assetRoot(cwd), `${record.id}.json`)
+  const next = { ...record, status, reason, decidedBy: by, decidedAt: new Date().toISOString() }
+  writeFileSync(metaPath, JSON.stringify(next, null, 2))
+  return next
+}
+
+/** Copy an asset's bytes to a path inside the workspace, returning the target. */
+function materialiseAsset(cwd, record, target) {
+  const source = join(assetRoot(cwd), 'blobs', `${record.id}${extname(record.name) || extensionForMediaType(record.mediaType)}`)
+  if (!existsSync(source)) throw new Error(`Asset ${record.id.slice(0, 8)} has no blob on disk; it may have been pruned.`)
+  const absolute = resolve(cwd, String(target))
+  mkdirSync(dirname(absolute), { recursive: true })
+  copyFileSync(source, absolute)
+  return absolute
+}
+
 // ---------------------------------------------------------------------------
 // Device leases: who is using the Tiiny right now
 // ---------------------------------------------------------------------------
@@ -1280,15 +1424,19 @@ async function notifyBackgroundImage(ctx, exec, image, caption) {
 async function finishImage(ctx, exec, result, { prompt, savePath, label, background = false }) {
   if (!exec.agent) throw new Error('The Tiiny image tools require an agent session.')
   const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const extension = IMAGE_MEDIA_EXTENSIONS[result.mediaType] ?? '.png'
+  // Default names say what they are (`brass-desk-lamp-3f9a2c.png`) and re-running
+  // the same prompt overwrites its own file instead of adding another timestamp.
+  const stem = artifactStem({ prompt: prompt ?? label, model: result.model, params: { size: result.size ?? null } })
   const target = savePath
     ? resolve(cwd, String(savePath))
-    : join(cwd, 'tiiny-images', `tiiny-${label}-${stamp}${extension}`)
+    : join(cwd, 'tiiny-images', `${stem}${extension}`)
   mkdirSync(dirname(target), { recursive: true })
   writeFileSync(target, result.bytes)
 
   const notes = [...result.notes]
+  const asset = recordAsset(cwd, { path: target, kind: 'image', model: result.model, prompt, mediaType: result.mediaType, params: { size: result.size ?? null } })
+  if (asset?.duplicate) notes.push(`Same bytes as asset ${asset.id.slice(0, 8)}; the blob store deduped it.`)
   let image = null
   const attachments = ctx.get('attachments')
   if (attachments) {
@@ -3872,6 +4020,8 @@ export const __inboxTesting = { notifyBackgroundImage }
 
 export const __videoTesting = { runTextToVideo, VIDEO_PREFERENCE, rankVideoModels }
 
+export const __assetTesting = { recordAsset, listAssets, findAsset, decideAsset, materialiseAsset, artifactStem, assetRoot, ASSET_DIR }
+
 export const __threeDTesting = { hub3DStage, stageTolerant, artifactRef, pickArtifact, allowedList }
 
 export const __capabilityTesting = { surfaceFor, MODEL_SURFACES, UNADAPTED_CAPABILITIES }
@@ -4276,6 +4426,86 @@ function writeCadExport(session, target, { part, size, view, scene }) {
 
 export function apply(ctx, config = {}) {
   registerGuarded(ctx.tools, config, textTool({
+    name: 'tiiny_assets',
+    description: 'Curate what this workspace has generated: list the asset store, inspect one, approve or reject it with a reason, copy one into the workspace, or prune rejected ones. '
+      + 'Every produced file is recorded under `.tiiny-assets/` with its model, prompt and parameters, content-addressed so identical bytes are stored once. '
+      + 'Rejecting keeps the reason — that is what tells the next run what to change — and the workspace copy stays untouched unless you prune.',
+    parameters: params({
+      action: { type: 'string', enum: ['list', 'show', 'approve', 'reject', 'import', 'prune'], description: 'What to do. Default: list.' },
+      id: { type: 'string', description: 'Asset id, id prefix, or file name, for show/approve/reject/import.' },
+      reason: { type: 'string', description: 'Why it is being rejected, in the user\'s words. Stored with the asset.' },
+      path: { type: 'string', description: 'Destination inside the workspace for action=import.' },
+      kind: { type: 'string', description: 'Filter by kind (image, 3d, video, music, svg) for action=list.' },
+      status: { type: 'string', enum: ['approved', 'rejected', 'pending'], description: 'Filter by status for action=list.' },
+      older_than_days: { type: 'number', description: 'For prune: only remove rejected assets older than this. Default 7.' },
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('The Tiiny asset store requires an agent session.')
+      const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+      const action = String(args.action ?? 'list')
+      const describe = (record) => {
+        const age = Math.round((Date.now() - Date.parse(record.createdAt)) / 3600000)
+        const when = age < 48 ? `${age}h ago` : `${Math.round(age / 24)}d ago`
+        return `${record.id.slice(0, 8)}  ${String(record.kind).padEnd(6)} ${record.status.padEnd(8)} ${when.padStart(7)}  ${record.name}`
+          + `${record.reason ? `\n            rejected: ${record.reason}` : ''}`
+      }
+      if (action === 'list') {
+        const records = listAssets(cwd, { kind: args.kind ?? null, status: args.status ?? null })
+        if (records.length === 0) return { text: 'No assets recorded in this workspace yet.' }
+        const counts = records.reduce((acc, r) => ({ ...acc, [r.status]: (acc[r.status] ?? 0) + 1 }), {})
+        const total = records.reduce((sum, r) => sum + (r.bytes ?? 0), 0)
+        return {
+          text: [`${records.length} asset(s), ${(total / 2 ** 20).toFixed(1)} MiB on disk — ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(', ')}`, '', ...records.slice(0, 50).map(describe)].join('\n'),
+          assets: records.length,
+        }
+      }
+      if (action === 'prune') {
+        const days = Number(args.older_than_days ?? 7)
+        const cutoff = Date.now() - days * 86400000
+        const doomed = listAssets(cwd, { status: 'rejected' }).filter((r) => Date.parse(r.createdAt) < cutoff)
+        let freed = 0
+        for (const record of doomed) {
+          const root = assetRoot(cwd)
+          const blob = join(root, 'blobs', `${record.id}${extname(record.name)}`)
+          if (existsSync(blob)) { freed += record.bytes ?? 0; rmSync(blob, { force: true }) }
+          rmSync(join(root, `${record.id}.json`), { force: true })
+        }
+        return { text: `Pruned ${doomed.length} rejected asset(s) older than ${days} day(s), freeing ${(freed / 2 ** 20).toFixed(1)} MiB.` }
+      }
+      const record = findAsset(cwd, args.id)
+      if (!record) throw new Error(`No asset matching "${args.id ?? ''}". Use action=list to see ids.`)
+      if (action === 'show') {
+        return {
+          text: [
+            `asset ${record.id.slice(0, 8)}  ${record.name}`,
+            `kind ${record.kind}  model ${record.model ?? '—'}  ${(record.bytes / 1024).toFixed(0)} KiB`,
+            `path ${record.workspacePath}`,
+            `status ${record.status}${record.decidedBy ? ` (by ${record.decidedBy})` : ''}${record.reason ? ` — ${record.reason}` : ''}`,
+            `prompt ${record.prompt ?? '—'}`,
+            record.params ? `params ${JSON.stringify(record.params)}` : null,
+            `first seen ${record.createdAt}  used ${record.uses?.length ?? 1} time(s)`,
+          ].filter(Boolean).join('\n'),
+          path: resolve(cwd, record.workspacePath),
+        }
+      }
+      if (action === 'approve' || action === 'reject') {
+        if (action === 'reject' && !String(args.reason ?? '').trim()) {
+          throw new Error('A rejection needs a reason: it is what tells the next generation what to change.')
+        }
+        const next = decideAsset(cwd, record.id, { status: action === 'approve' ? 'approved' : 'rejected', reason: args.reason ?? null, by: 'tool' })
+        return { text: `${record.name}: ${next.status}${next.reason ? ` — ${next.reason}` : ''}`, path: resolve(cwd, record.workspacePath) }
+      }
+      if (action === 'import') {
+        if (!args.path) throw new Error('action=import needs a path inside the workspace.')
+        if (record.status === 'rejected') throw new Error(`${record.name} was rejected${record.reason ? ` (${record.reason})` : ''}; approve it before importing.`)
+        const target = materialiseAsset(cwd, record, String(args.path))
+        return { text: `Copied ${record.name} to ${relative(cwd, target)}`, path: target }
+      }
+      throw new Error(`Unknown action "${action}".`)
+    },
+  }))
+
+  registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_capabilities',
     description: 'Which models on the Tiiny can actually be called, and as what. '
       + 'For every installed model: its capability, the hub endpoint that serves it, the fields that endpoint needs, or why it has none. '
@@ -4512,6 +4742,7 @@ export function apply(ctx, config = {}) {
       }
       mkdirSync(dirname(target), { recursive: true })
       writeFileSync(target, bytes)
+      recordAsset(cwd, { path: target, kind: 'svg', model: wanted.model_id, prompt: basename(source), mediaType: 'image/svg+xml' })
       const seconds = Number(((Date.now() - started) / 1000).toFixed(1))
       return { path: target, model: wanted.model_id, bytes: bytes.length, seconds, notes: [] }
     },
@@ -5119,7 +5350,7 @@ export function apply(ctx, config = {}) {
         const stamp = new Date().toISOString().replace(/[:.]/g, '-')
         const target = args.save_path
           ? resolve(cwd, String(args.save_path))
-          : join(cwd, 'tiiny-3d', `tiiny-3d-${stamp}.glb`)
+          : join(cwd, 'tiiny-3d', `${artifactStem({ prompt: basename(sourcePath), model: args.model ?? null })}.glb`)
 
         const run = async ({ signal, onProgress }) => {
           const result = await runImageTo3D(config, {
@@ -5136,6 +5367,7 @@ export function apply(ctx, config = {}) {
           })
           mkdirSync(dirname(target), { recursive: true })
           writeFileSync(target, result.bytes)
+          recordAsset(cwd, { path: target, kind: '3d', model: result.model, prompt: basename(sourcePath), mediaType: 'model/gltf-binary' })
           await restoreChatModel(config, exec)
           return `3D model saved: ${target} (${result.bytes.length} bytes)`
         }
@@ -5148,6 +5380,7 @@ export function apply(ctx, config = {}) {
           })
           mkdirSync(dirname(target), { recursive: true })
           writeFileSync(target, result.bytes)
+          recordAsset(cwd, { path: target, kind: '3d', model: result.model, prompt: basename(sourcePath), mediaType: 'model/gltf-binary' })
           await restoreChatModel(config, exec)
           return {
             status: 'completed',
@@ -5203,8 +5436,9 @@ export function apply(ctx, config = {}) {
         if (!exec.agent) throw new Error('The Tiiny 3D tools require an agent session.')
         const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
         const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-        const target = args.save_path ? resolve(cwd, String(args.save_path)) : join(cwd, 'tiiny-3d', `tiiny-3d-${stamp}.glb`)
-        const imageTarget = join(dirname(target), `tiiny-3d-source-${stamp}.png`)
+        const stem = artifactStem({ prompt, model: args.model ?? null, params: { quality: args.quality ?? null } })
+        const target = args.save_path ? resolve(cwd, String(args.save_path)) : join(cwd, 'tiiny-3d', `${stem}.glb`)
+        const imageTarget = join(dirname(target), `${stem}-source.png`)
 
         const work = async ({ signal, onProgress }) => {
           const result = await runTextTo3D(config, {
@@ -5213,6 +5447,7 @@ export function apply(ctx, config = {}) {
           })
           mkdirSync(dirname(target), { recursive: true })
           writeFileSync(target, result.bytes)
+          recordAsset(cwd, { path: target, kind: '3d', model: result.model, prompt, mediaType: 'model/gltf-binary' })
           writeFileSync(imageTarget, result.image.bytes)
           await restoreChatModel(config, exec)
           return { path: target, imagePath: imageTarget, model: result.model, bytes: result.bytes.length, notes: result.notes }
@@ -5280,7 +5515,7 @@ export function apply(ctx, config = {}) {
         if (!exec.agent) throw new Error('The Tiiny video tools require an agent session.')
         const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
         const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-        const target = args.save_path ? resolve(cwd, String(args.save_path)) : join(cwd, 'tiiny-videos', `tiiny-video-${stamp}.mp4`)
+        const target = args.save_path ? resolve(cwd, String(args.save_path)) : join(cwd, 'tiiny-videos', `${artifactStem({ prompt, model: args.model ?? null })}.mp4`)
         let startImage = null
         if (args.image_path) {
           const p = resolve(cwd, String(args.image_path))
@@ -5296,6 +5531,7 @@ export function apply(ctx, config = {}) {
           })
           mkdirSync(dirname(target), { recursive: true })
           writeFileSync(target, result.bytes)
+          recordAsset(cwd, { path: target, kind: 'video', model: result.model, prompt, mediaType: 'video/mp4' })
           await restoreChatModel(config, exec)
           return { path: target, model: result.model, bytes: result.bytes.length, notes: result.notes }
         }
@@ -5357,9 +5593,10 @@ export function apply(ctx, config = {}) {
           const result = await runMusic(config, { prompt, lyrics: args.lyrics ?? null, model: args.model ?? null, signal, onProgress, format: args.format ?? 'wav', exec, force: args.force === true })
           const target = args.save_path
             ? resolve(cwd, String(args.save_path))
-            : join(cwd, 'tiiny-music', `tiiny-music-${stamp}${audioExtension(result.mediaType)}`)
+            : join(cwd, 'tiiny-music', `${artifactStem({ prompt, model: args.model ?? null })}${audioExtension(result.mediaType)}`)
           mkdirSync(dirname(target), { recursive: true })
           writeFileSync(target, result.bytes)
+          recordAsset(cwd, { path: target, kind: 'music', model: result.model, prompt, mediaType: result.mediaType })
           await restoreChatModel(config, exec)
           return { path: target, model: result.model, mediaType: result.mediaType, bytes: result.bytes.length, endpoint: result.endpoint, notes: result.notes }
         }
