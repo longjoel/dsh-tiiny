@@ -246,6 +246,9 @@ function httpJson(address, path, { method = 'GET', headers = {}, body, timeoutMs
       method,
       headers: {
         ...(payload === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }),
+        // Long jobs reuse nothing: a keep-alive socket the device has since closed
+        // shows up as ETIMEDOUT minutes in, which is what a music generation hit.
+        ...(timeoutMs > 120000 ? { Connection: 'close' } : {}),
         ...headers,
       },
       timeout: timeoutMs,
@@ -283,7 +286,7 @@ function httpJson(address, path, { method = 'GET', headers = {}, body, timeoutMs
   })
 }
 
-async function call(config, path, { method = 'GET', body, host, auth = true, timeoutMs, signal, headers: extraHeaders, port, raw } = {}) {
+async function call(config, path, { method = 'GET', body, host, auth = true, timeoutMs, signal, headers: extraHeaders, port, raw, withResponse = false } = {}) {
   const connection = resolveConnection(config)
   const { address, authKey } = connection
   const headers = { ...(extraHeaders ?? {}) }
@@ -302,6 +305,7 @@ async function call(config, path, { method = 'GET', body, host, auth = true, tim
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`Tiiny ${method} ${host ? `[${host}] ` : ''}${path} failed (${response.status}): ${describeBody()}`)
   }
+  if (withResponse) return { body: response.body, headers: response.headers ?? {}, status: response.status }
   if (Buffer.isBuffer(response.body) && /^\s*application\/json/i.test(response.headers?.['content-type'] ?? '')) {
     // A JSON body on a binary endpoint is the device reporting an error with 200.
     let parsed
@@ -2064,45 +2068,61 @@ async function fetchVideoBytes(config, id, job, signal) {
  * Rather than hard-code one guess, the tool tries the endpoints a music runtime
  * plausibly serves, uses the first that answers, and reports which one worked.
  */
-const MUSIC_ENDPOINTS = ['/v1/audio/generations', '/v1/audio/music', '/v1/music/generations', '/v1/audio/speech']
-
-async function runMusic(config, { prompt, lyrics = null, model = null, signal, onProgress, seconds = null, exec = null, force = false }) {
-  const { model: chosen, port } = await musicInstance(config, model, signal, exec, force)
+async function runMusic(config, { prompt, lyrics = null, model = null, signal, onProgress, format = 'wav', exec = null, force = false }) {
+  // Documented endpoint (dev.tiiny.ai, "Music Generation"): POST /music/generate/wav
+  // with {model, config: {lyrics, caption}} answering raw audio bytes plus an
+  // X-Session-Id header. The route is NOT /v1/music, which is why every guess at
+  // it returned "no model serving music".
+  const { model: chosen } = await musicInstance(config, model, signal, exec, force)
   const notes = []
-  const attemptBodies = [
-    { model: chosen, prompt, ...(lyrics ? { lyrics } : {}), ...(seconds ? { duration: seconds } : {}) },
-    { model: chosen, input: prompt, ...(lyrics ? { lyrics } : {}) },
-    { input: prompt, ...(lyrics ? { lyrics } : {}) },
-  ]
-  const tried = []
-  for (const path of MUSIC_ENDPOINTS) {
-    for (const body of attemptBodies) {
-      const attempt = await settle(call(config, path, { port, auth: false, method: 'POST', body, raw: true, signal, timeoutMs: 30 * 60 * 1000 }))
-      if (!attempt.ok) {
-        const message = String(attempt.error)
-        tried.push(`${path}: ${message.replace(/^.*?failed \(\d+\): /, '').slice(0, 90)}`)
-        continue
-      }
-      if (Buffer.isBuffer(attempt.value) && attempt.value.length > 0) {
-        notes.push(`Served by ${path} on the ${chosen} instance. This endpoint was not previously verified; if it works here, pin it.`)
-        const mediaType = sniffAudioMediaType(attempt.value, null)
-        return { bytes: attempt.value, model: chosen, mediaType, endpoint: path, notes }
-      }
-      // A JSON answer may carry the audio inline or a status to poll.
-      const item = openAiItem(attempt.value)
-      const b64 = item?.b64_json ?? item?.audio ?? item?.audio_data
-      if (b64) {
-        notes.push(`Served by ${path} (inline audio).`)
-        const bytes = Buffer.from(String(b64), 'base64')
-        return { bytes, model: chosen, mediaType: sniffAudioMediaType(bytes, null), endpoint: path, notes }
-      }
-      tried.push(`${path}: answered without audio (${JSON.stringify(attempt.value).slice(0, 90)})`)
+  const config_ = {
+    caption: String(prompt ?? '').trim(),
+    ...(lyrics ? { lyrics: String(lyrics) } : {}),
+  }
+  onProgress?.({ line: `generating with ${chosen} (a song takes several minutes)`, stage: 'music', percent: 0, eta: null })
+  // One dropped connection is a network event, not a failed generation. Try twice.
+  // Our own HTTP client, not fetch: a song takes minutes and Node's fetch gives up
+  // on the body after 300 s ("fetch failed" mid-generation).
+  let response = null
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      response = await call(config, `/v1/music/generate/${format === 'mp3' ? 'mp3' : 'wav'}`, {
+        method: 'POST',
+        host: 'openai.api.tiiny',
+        body: { model: chosen, config: config_ },
+        raw: true,
+        withResponse: true,
+        timeoutMs: 60 * 60 * 1000,
+        signal,
+      })
+      break
+    } catch (error) {
+      const message = String(error?.message ?? error)
+      if (attempt === 2 || !/ETIMEDOUT|ECONNRESET|socket hang up|Cannot reach/i.test(message)) throw error
+      notes.push(`The connection dropped mid-generation; retried once (${message.slice(0, 80)}).`)
     }
   }
-  throw new Error(`No music endpoint answered on ${chosen} (port ${port}). Tried: ${tried.join(' | ')}`)
+  const bytes = Buffer.isBuffer(response.body) ? response.body : Buffer.from(response.body ?? '')
+  const sessionId = response.headers['x-session-id'] ?? null
+  if (sessionId) notes.push(`Session ${sessionId}: download MP3 later with /music/sessions/${sessionId}/download?format=mp3, for about an hour.`)
+  const mediaType = format === 'mp3' ? 'audio/mpeg' : 'audio/wav'
+  const contentType = String(response.headers['content-type'] ?? '')
+  if (!/^(audio\/|application\/octet-stream)/.test(contentType)) {
+    notes.push(`Unexpected content type ${contentType || '(none)'}; saved anyway.`)
+  }
+  const seconds = await audioSeconds(bytes)
+  return { bytes, model: chosen, mediaType, sessionId, seconds, notes }
 }
 
-/** The running music model and its port; loads one when the device is idle. */
+/** Duration of an audio buffer, when ffprobe is available. */
+async function audioSeconds(bytes) {
+  try {
+    const out = await runMedia('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', '-'], { input: bytes })
+    const value = parseFloat(String(out).trim())
+    return Number.isFinite(value) ? Number(value.toFixed(2)) : null
+  } catch { return null }
+}
+
 async function musicInstance(config, model, signal, exec = null, force = false) {
   const installed = (await api(config, '/api/v1/models/'))?.data ?? []
   const music = installed.filter((m) => (m.capabilities ?? []).includes('music') || m.type === 'Music Generation')
@@ -3743,23 +3763,28 @@ const MODEL_SURFACES = {
   edits: { label: 'image editing', endpoint: '/v1/images/edits', call: 'multipart: image + prompt', why: 'image to image' },
   speech: { label: 'speech', endpoint: '/v1/audio/speech', call: 'input + (voice preset | instructions)', why: 'text to speech' },
   transcriptions: { label: 'transcription', endpoint: '/v1/audio/transcriptions', call: 'multipart: file', why: 'speech to text' },
-  embeddings: { label: 'embeddings', endpoint: '/v1/embeddings', call: 'input (string or array)', why: 'text to vectors' },
+  native_asr: { label: 'native ASR', endpoint: '/v1/asr/recognize', call: 'see docs: hotwords, streaming over WS', why: 'Tiiny native recognition' },
+  embeddings: { label: 'embeddings', endpoint: '/v1/embeddings', call: 'input (string or array), dimensions?', why: 'text to vectors' },
   rerank: { label: 'reranking', endpoint: '/v1/rerank', call: 'query + documents', why: 'reorder candidates' },
-  videos: { label: 'video', endpoint: '/v1/videos', call: 'prompt, width/height (LTX), 5 s only', why: 'text or image to video' },
-  threed: { label: '3D', endpoint: '/v1/3d/tasks', call: 'multipart: stage + image', why: 'image to mesh, staged' },
-  ocr: { label: 'OCR', endpoint: '/v1/ocr', call: 'image', why: 'text in images' },
+  videos: { label: 'video', endpoint: '/v1/videos', call: 'prompt, model canvas (LTX 768x512/1344x768, Wan 1280x704/704x1280), 5 s only', why: 'text or image to video' },
+  threed: { label: '3D', endpoint: '/v1/3d/tasks', call: 'multipart: stage + image; per-model params and refs', why: 'image to mesh, staged' },
+  ocr: { label: 'OCR', endpoint: '/v1/ocr', call: 'input: url or base64; /v1/ocr/layout for layout', why: 'text in images' },
+  // Not OpenAI-shaped, but reachable — these were documented at dev.tiiny.ai
+  // under "Tiiny SDK" and are what this plugin originally failed to find.
+  music: { label: 'music', endpoint: '/v1/music/generate/wav', call: '{model, config: {caption, lyrics}} → audio bytes; sessions at /music/sessions/<id>', why: 'song from caption and lyrics' },
+  svg: { label: 'image to SVG', endpoint: '/v1/svg/vectorize', call: 'multipart: image → SVG (one at a time; 409 when busy)', why: 'vectorize a bitmap' },
+  systemone: { label: 'classification', endpoint: '/v1/systemone', call: '{model, state, questions: {choice|noul|score}}', why: 'Jev decision model' },
 }
-// Capabilities the device can report but the hub has no adapter for.
-const UNADAPTED_CAPABILITIES = {
-  svg: 'image to vector (Unlimited-SVG) — the model runs, but no hub endpoint serves it',
-  music: 'music generation — the route exists but reports no model serving music',
-  classifications: 'text classification — exposed only through the vendor "systemone" capability',
-}
+// Capabilities with no endpoint at all on this firmware.
+const UNADAPTED_CAPABILITIES = {}
 
 /** Which hub surface, if any, can call this model. */
 function surfaceFor(meta, hub) {
   const capability = (meta.capabilities ?? [])[0] ?? null
   if (capability && UNADAPTED_CAPABILITIES[capability]) return { surface: null, capability, reason: UNADAPTED_CAPABILITIES[capability] }
+  // Capabilities served on their own native path win: `svg`, `music` and
+  // `systemone` are reachable, just not through an OpenAI-shaped route.
+  if (capability && MODEL_SURFACES[capability]) return { surface: MODEL_SURFACES[capability], capability }
   if (hub && hub.supports_chat === true) return { surface: MODEL_SURFACES.chat, capability: capability ?? 'chat' }
   const byType = {
     'Text-to-Image': MODEL_SURFACES.images,
@@ -4516,6 +4541,126 @@ export function apply(ctx, config = {}) {
     },
   }))
 
+  // Two capabilities the hub serves under native (non-OpenAI) paths, documented
+  // at dev.tiiny.ai: image→SVG vectorization and Jev state classification.
+  registerGuarded(ctx.tools, config, textTool({
+    name: 'tiiny_vectorize',
+    description: 'Redraw an image as an editable SVG on the Tiiny (baidu/Unlimited-SVG): logos, diagrams, CAD drawings, photos. '
+      + 'Returns the SVG file; the layers come back named (background, circle, path), so the result is editable rather than a traced mess. '
+      + 'One image at a time: a second call while one runs gets 409, which this tool waits out.',
+    parameters: params({
+      image_path: { type: 'string', description: 'Image to vectorize, relative to the working directory.' },
+      save_path: { type: 'string', description: 'Where to write the .svg. Omit for tiiny-vector/<timestamp>.svg.' },
+      model: { type: 'string', description: 'SVG model id. Omit to use whatever SVG model is running, else the first installed.' },
+      force: { type: 'boolean', description: 'Override the shared-device guard.' },
+    }, ['image_path']),
+    timeoutMs: 900000,
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false, required: ['path'],
+        properties: { path: { type: 'string' }, model: { type: 'string' }, bytes: { type: 'integer' }, seconds: { type: 'number' }, notes: { type: 'array', items: { type: 'string' } } },
+      },
+      render: (_args, value) => [{ type: 'text', text: `SVG saved: ${value.path} (${value.bytes} bytes in ${value.seconds}s with ${String(value.model).split('/').pop()})` }],
+    },
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('The Tiiny vectorize tool requires an agent session.')
+      const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+      const source = resolve(cwd, String(args.image_path ?? ''))
+      if (!existsSync(source)) throw new Error(`No image at ${source}.`)
+      const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+      const models = installed.filter((m) => (m.capabilities ?? []).includes('svg'))
+      if (models.length === 0) throw new Error('No SVG model is installed. Add baidu/Unlimited-SVG from Settings → Tiiny.')
+      const state = await deviceModelState(config)
+      const wanted = args.model ? models.find((m) => m.model_id === args.model) : (models.find((m) => state.runningIds.includes(m.model_id)) ?? models[0])
+      if (!wanted) throw new Error(`${args.model} is not an installed SVG model.`)
+      const loaded = await ensureModelLoaded(config, wanted.model_id, [], { exec, intent: 'vectorize', force: args.force === true })
+      if (loaded.state !== 'ready') throw new Error(`Could not load ${wanted.model_id}: ${loaded.error ?? 'unknown error'}`)
+      const target = args.save_path
+        ? resolve(cwd, String(args.save_path))
+        : join(cwd, 'tiiny-vector', `vector-${new Date().toISOString().replace(/[:.]/g, '-')}.svg`)
+      const data = readFileSync(source)
+      const form = multipartForm({}, [{ field: 'image', name: basename(source), mediaType: sniffImageMediaType(data) ?? 'image/png', data }])
+      const started = Date.now()
+      let response
+      for (let attempt = 0; attempt < 20; attempt++) {
+        try {
+          response = await call(config, '/v1/svg/vectorize', {
+            method: 'POST', host: 'openai.api.tiiny', body: form.body,
+            headers: { 'Content-Type': form.contentType }, raw: true, signal: exec.signal, timeoutMs: 600000,
+          })
+          break
+        } catch (error) {
+          // 409 means the single-conversion slot is busy; wait for health, then retry.
+          if (!/failed \(409\)/.test(String(error?.message ?? error)) || attempt === 19) throw error
+          await sleep(3000)
+        }
+      }
+      const bytes = Buffer.isBuffer(response) ? response : Buffer.from(response?.data ?? '')
+      if (bytes.length === 0 || !/^<\?xml|^<svg/i.test(bytes.subarray(0, 200).toString('utf8').trim())) {
+        throw new Error('The device returned something that is not an SVG.')
+      }
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, bytes)
+      const seconds = Number(((Date.now() - started) / 1000).toFixed(1))
+      return { path: target, model: wanted.model_id, bytes: bytes.length, seconds, notes: [] }
+    },
+  }))
+
+  registerGuarded(ctx.tools, config, textTool({
+    name: 'tiiny_classify',
+    description: 'Ask a decision model (Jev / "systemone") to answer questions about a piece of text or an image, with probabilities. '
+      + 'This is not a chat model: you send one state plus named questions, and get an answer and confidence per question. '
+      + 'Question types: "choice" (pick one criterion), "noul" (yes/no probability), "score" (ranked criteria). '
+      + 'Cheap and fast: a small model rates routing, intent, anger, urgency and similar.',
+    parameters: params({
+      state: { type: 'string', description: 'The thing to evaluate: a message, a description of an image, a transcript.' },
+      questions: {
+        type: 'object',
+        description: 'Named questions. Each is {type: "choice"|"noul"|"score", instructions, criteria?}. criteria is an object of {label: null} for choice, or an array of labels for score.',
+        additionalProperties: true,
+      },
+      model: { type: 'string', description: 'Decision model id. Omit to use whatever classification model is running, else the first installed.' },
+      force: { type: 'boolean', description: 'Override the shared-device guard.' },
+    }, ['state', 'questions']),
+    timeoutMs: 600000,
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false, required: ['answers'],
+        properties: { model: { type: 'string' }, answers: { type: 'object', additionalProperties: true }, usage: { type: 'object', additionalProperties: true }, notes: { type: 'array', items: { type: 'string' } } },
+      },
+      render: (_args, value) => {
+        const lines = [`Answers from ${String(value.model).split('/').pop()}:`]
+        for (const [name, answer] of Object.entries(value.answers ?? {})) {
+          if (answer.choice !== undefined) {
+            const best = Object.entries(answer.probabilities ?? {}).sort((a, b) => b[1] - a[1])[0]
+            lines.push(`- ${name}: ${answer.choice} (${(best ? best[1] * 100 : 0).toFixed(1)}% confidence)`)
+          } else if (answer.noul !== undefined) {
+            lines.push(`- ${name}: ${(answer.noul * 100).toFixed(1)}%`)
+          } else lines.push(`- ${name}: ${JSON.stringify(answer).slice(0, 120)}`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      const state = String(args.state ?? '').trim()
+      if (!state) throw new Error('state is required.')
+      const questions = args.questions
+      if (!questions || typeof questions !== 'object' || Object.keys(questions).length === 0) throw new Error('questions must be a non-empty object.')
+      const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+      const models = installed.filter((m) => m.type === 'Text Classification' || (m.capabilities ?? []).includes('systemone'))
+      if (models.length === 0) throw new Error('No text-classification model is installed. Add vllm-sr/d3-lite or similar from Settings → Tiiny.')
+      const running = await deviceModelState(config)
+      const wanted = args.model ? models.find((m) => m.model_id === args.model) : (models.find((m) => running.runningIds.includes(m.model_id)) ?? models[0])
+      if (!wanted) throw new Error(`${args.model} is not an installed classification model.`)
+      const loaded = await ensureModelLoaded(config, wanted.model_id, [], { exec, intent: 'classification', force: args.force === true })
+      if (loaded.state !== 'ready') throw new Error(`Could not load ${wanted.model_id}: ${loaded.error ?? 'unknown error'}`)
+      const response = await call(config, '/v1/systemone', {
+        method: 'POST', host: 'openai.api.tiiny', body: { model: wanted.model_id, state, questions }, signal: exec.signal, timeoutMs: 300000,
+      })
+      return { model: wanted.model_id, answers: response?.answers ?? {}, usage: response?.usage ?? {}, notes: [] }
+    },
+  }))
+
   registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_activity',
     description: 'Show what the Tiiny is doing right now and who is doing it: running models with their in-flight request counts, models loading, '
@@ -5234,14 +5379,14 @@ export function apply(ctx, config = {}) {
     registerGuarded(child.tools, config, {
       name: 'tiiny_music',
       timeoutMs: 1800000,
-      description: 'Generate music or a song on a running music model (for example m-a-p/YuE2-3B). '
-        + 'No music generation has completed on this firmware: 0.1.64 exposes /v1/music and /v1/music/generations but answers "No model serving music is loaded" '
-        + 'even with a music model running. The tool tries the endpoints a music runtime plausibly serves and reports which one answered; if it fails, the error lists every attempt.',
+      description: 'Generate a song or instrumental on a running music model (m-a-p/YuE2-3B and similar) from a style caption and optional lyrics. '
+        + 'POSTs /v1/music/generate/<format> with {model, config:{caption, lyrics}} and returns raw audio. '
+        + 'Measured: a full song takes about 3.5 minutes and produces minutes of audio (one YuE2 run gave 23.7 MB of WAV); the device keeps it for about an hour.',
       parameters: params({
         prompt: { type: 'string', description: 'Style and mood, e.g. "warm acoustic guitar, gentle rain, contemplative".' },
         lyrics: { type: 'string', description: 'Optional lyrics or a vocal description, if the model takes them.' },
         model: { type: 'string', description: 'Music model id. Omit to use a running one, else the first installed.' },
-        seconds: { type: 'number', description: 'Requested length in seconds, when the service honours it.' },
+        format: { type: 'string', enum: ['wav', 'mp3'], description: 'Audio format (default wav). mp3 is fetched from the same generation.' },
         save_path: { type: 'string', description: 'Where to save the audio. Omit for tiiny-music/.' },
         background: { type: 'boolean', description: 'Default true: return a job id at once and collect it with tiiny_jobs.' },
               force: { type: 'boolean', description: 'Take the device even if another session is using it. The guard refuses a load that would displace a render or model another session holds; this overrides that.' },
@@ -5269,7 +5414,7 @@ export function apply(ctx, config = {}) {
         const cwd = await child.workingDirectory.ensure(exec.agent, exec.signal)
         const stamp = new Date().toISOString().replace(/[:.]/g, '-')
         const work = async ({ signal, onProgress }) => {
-          const result = await runMusic(config, { prompt, lyrics: args.lyrics ?? null, model: args.model ?? null, signal, onProgress, seconds: args.seconds ?? null, exec, force: args.force === true })
+          const result = await runMusic(config, { prompt, lyrics: args.lyrics ?? null, model: args.model ?? null, signal, onProgress, format: args.format ?? 'wav', exec, force: args.force === true })
           const target = args.save_path
             ? resolve(cwd, String(args.save_path))
             : join(cwd, 'tiiny-music', `tiiny-music-${stamp}${audioExtension(result.mediaType)}`)

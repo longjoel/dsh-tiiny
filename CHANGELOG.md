@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.32.0] - 2026-12-26
+
+### Added
+
+- **`tiiny_vectorize`** — image → editable SVG (`POST /v1/svg/vectorize`). The
+  layers come back named (`background`, `circle`, `path`), so the result is
+  editable rather than a traced smear. Waits out the 409 while one conversion runs.
+- **`tiiny_classify`** — Jev decision models (`POST /v1/systemone`): one state plus
+  named questions, answered with probabilities. A routing question came back
+  `billing 98%` and "is the customer angry" `82%` in about a second.
+
+### Fixed
+
+- **`tiiny_music` works.** It was never "unreachable": the endpoint is
+  `/v1/music/generate/{wav,mp3}`, not `/v1/music`. Verified: 8.4 MB of audio in
+  **75 s** with a session id for later MP3 retrieval.
+- **The HTTP client reused keep-alive sockets for long jobs**, which the device
+  closes, surfacing as `ETIMEDOUT` minutes into a generation. Requests longer than
+  two minutes now send `Connection: close`, and a dropped music request is retried
+  once.
+- **The capability map was wrong** in 0.30: it claimed `svg`, `music` and
+  classification had no endpoint. They do — on native paths, documented at
+  dev.tiiny.ai. The map and `tiiny_capabilities` now name them.
+
+### Why this took three attempts
+
+The official reference ships its whole content as markdown in
+`https://dev.tiiny.ai/docs-data.js`. Two releases of guessing were spent on
+`/v1/music`, `/v1/music/generations` and `/v1/svg` — all plausible, all wrong.
+A 404 from a guessed path is not evidence a capability is missing.
+
 ## [0.31.0] - 2026-12-26
 
 ### Added
