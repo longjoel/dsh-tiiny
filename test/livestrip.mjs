@@ -7,8 +7,22 @@
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import React from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { createRequire } from 'node:module'
+
+// React is what the harness supplies at runtime, not a dependency of this
+// package. Skip cleanly when it is absent rather than failing a build that has no
+// reason to install it; CI installs it so the check actually runs there.
+const require = createRequire(import.meta.url)
+let React = null
+let renderToStaticMarkup = null
+try {
+  React = require('react')
+  ;({ renderToStaticMarkup } = require('react-dom/server'))
+} catch {
+  console.log('skip strip checks: react and react-dom are not installed here')
+  console.log('     npm install --no-save react@18.3.1 react-dom@18.3.1')
+  process.exit(0)
+}
 
 const here = dirname(fileURLToPath(import.meta.url))
 globalThis.window = { __ModuleLoader__: { load: ({ factory }) => { globalThis.__factory = factory } } }
