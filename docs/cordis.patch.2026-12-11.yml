@@ -9,7 +9,7 @@
         displayName: Tiiny Pocket
         apiKeyEnv: TIINY_API_KEY
         api: openai-completions
-        baseURL: http://172.26.63.77/v1
+        baseURL: http://<device-ip>/v1
         defaultContextWindow: 262144
         defaultMaxTokens: 16384
         reasoning: high

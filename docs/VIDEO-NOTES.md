@@ -1,7 +1,7 @@
 # Tiiny video: verified findings
 
-Observed on hardware, not inferred. Firmware 0.1.62, device at
-`172.26.63.77:80`. A project agent drove `POST /v1/videos` by hand and reported
+Observed on hardware, not inferred. Firmware 0.1.62, device on the local
+network. A project agent drove `POST /v1/videos` by hand and reported
 these; the ones marked **re-checked** were reproduced while fixing the plugin.
 
 ## Routing and auth

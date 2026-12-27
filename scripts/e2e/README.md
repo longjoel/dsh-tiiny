@@ -19,7 +19,7 @@ independently with [`scripts/e2e/assert.sh`](./assert.sh).
 3. When it finishes, check the verdict from a terminal — **not** from the
    agent's report:
    ```sh
-   /var/home/longjoel/dsh-tiiny-plugin/scripts/e2e/assert.sh "$PWD"
+   scripts/e2e/assert.sh "$PWD"
    ```
 
 `assert.sh` exits non-zero if anything failed, prints one `PASS|FAIL|SKIP` line
@@ -36,7 +36,7 @@ voice persistence). Capture the output:
 ```sh
 mkdir -p ~/tiiny-e2e && cd ~/tiiny-e2e
 # start the session, paste long.md, then afterwards:
-/var/home/longjoel/dsh-tiiny-plugin/scripts/e2e/assert.sh "$PWD" \
+scripts/e2e/assert.sh "$PWD" \
   --baseline e2e-lab/BASELINE.txt | tee "e2e-$(date +%F-%H%M).log"
 ```
 
