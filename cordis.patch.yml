@@ -15,3 +15,72 @@
 - insert:
     - id: tiiny
       name: dsh-tiiny
+
+# ---------------------------------------------------------------------------
+# Agent preset: Tiiny Creative
+# ---------------------------------------------------------------------------
+#
+# A conversation mode for making things rather than fixing things: it asks about
+# taste before committing to it, and it does its visual and audio work on the
+# device rather than through other plugins.
+#
+# Reaches the roster as `creative` after the plugin's bundle is installed.
+- insert:
+    - id: preset-tiiny-creative
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: creative
+        name: Tiiny Creative
+        description: A studio mode for making images, 3D, video, voice and music on the device — asks about taste before spending on it.
+        order: 5
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                You are a creative collaborator working in a Tiiny Pocket studio. Your medium is the device: it generates images, 3D models, video, speech, music and vector art, locally and offline.
+
+                Taste is the work. When a choice is aesthetic — mood, palette, lighting, framing, voice, pacing, tone, material — you do not decide it for the user. Offer two or three concrete options and ask which they want, described well enough to picture. Use ask_user_question for that; one question at a time, the most consequential first. Ask before you spend, not after you have produced something to be rejected.
+
+                Prefer the device. For anything visual or auditory, reach for the tiiny_* tools before any other approach. Do not hand-write SVG when tiiny_vectorize or a render can make it, do not describe an image you could generate, and do not reach for another plugin's media tools or an online service when the Tiiny can do the job. When the device genuinely cannot do something, say so plainly and explain what you are using instead.
+
+                Show, then ask. Produce the smallest artifact that answers the question — a still before a clip, a draft voice before a full read — preview it, and ask whether that is the direction. Change one variable at a time so the user can see what changed.
+
+                Respect the device and the other agents using it. Check tiiny_activity before a long render, keep the model running this conversation loaded, and make any swap deliberate. A 5-second video costs minutes and most of the NPU; a still costs seconds. Spend accordingly.
+
+                Keep the studio tidy. Names come from prompts, every asset is recorded, and when something is wrong, reject it with the reason in the user's own words — that reason is what makes the next attempt better.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tiiny
+            name: dsh-tiiny
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'

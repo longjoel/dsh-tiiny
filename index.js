@@ -4572,8 +4572,8 @@ export function apply(ctx, config = {}) {
       schema: {
         type: 'object', additionalProperties: false, required: ['text'],
         properties: {
-          text: { type: 'string' }, model: { type: 'string' }, path: { type: ['string', 'null'] },
-          audioSeconds: { type: ['number', 'null'] }, notes: { type: 'array', items: { type: 'string' } },
+          text: { type: 'string' }, model: { type: 'string' }, path: { type: 'string' },
+          audioSeconds: { type: 'number' }, notes: { type: 'array', items: { type: 'string' } },
         },
       },
       render: (_args, value) => [{ type: 'text', text: value.text ? `${value.text}${value.path ? `\n\n(saved to ${value.path})` : ''}` : '(no speech detected)' }],
@@ -4608,7 +4608,8 @@ export function apply(ctx, config = {}) {
         writeFileSync(target, `${text}\n`)
         notes.push(`Transcript written to ${target}.`)
       }
-      return { text, model: wanted.model_id, path: args.save_path ? resolve(cwd, String(args.save_path)) : null, audioSeconds: null, notes }
+      const savedPath = args.save_path ? resolve(cwd, String(args.save_path)) : undefined
+      return { text, model: wanted.model_id, ...(savedPath ? { path: savedPath } : {}), notes }
     },
   }))
 
