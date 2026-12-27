@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.36.3] - 2026-12-27
+
+### Fixed
+
+- **Tool cards printed the model-facing envelope raw.** A background image job
+  rendered `<job>tiiny-…</job>`, `<status>running</status>` and `<content>…</content>`
+  as text in the card. The envelope parser now understands those tags, strips every
+  known tag from anything it does not consume, and a running job renders as a
+  progress card: spinner, prompt, the job id, and the sentence explaining what
+  happens next.
+- **`tiiny_text_to_video`, `tiiny_text_to_3d` and `tiiny_music` had no card of their
+  own**, so their envelopes leaked the same way. They share a new artifact view:
+  spinner while rendering, clean path and notes when finished.
+
+### Added
+
+- `npm run toolviews` renders the real components against the exact envelope a
+  backgrounded image tool returns, and asserts no tag reaches the page, a progress
+  state appears, and prose and notes survive. In CI.
+
 ## [0.36.2] - 2026-12-27
 
 ### Fixed

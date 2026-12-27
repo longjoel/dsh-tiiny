@@ -63,6 +63,9 @@ jobs:
         run: |
           npm install --no-save --no-audit --no-fund react@18.3.1 react-dom@18.3.1 || true
           npm run strip
+      # Tool cards must never print the model-facing envelope tags.
+      - name: Tool view rendering
+        run: npm run toolviews
       # Request shapes only — no device in CI. Live firmware behaviour is
       # `npm run drift` on a machine with a Tiiny attached.
       - name: Request-shape drift check
