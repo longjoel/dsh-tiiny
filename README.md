@@ -24,7 +24,7 @@ Everything else works without it.
 | **Images** | `tiiny_image_generate`, `tiiny_image_edit` on the device's image models |
 | **3D** | `tiiny_image_to_3d`: Hunyuan3D shape → texture → painted GLB |
 | **Modeling** | `tiiny_cad`, `tiiny_cad_inspect`: parametric parts with Sculta-Pipe, STEP/GLB/3MF export and studio renders — on the host, no device needed |
-| **Device** | `tiiny_status`, `tiiny_models`, `tiiny_load`, `tiiny_unload`, `tiiny_wifi`, `tiiny_jobs`, `tiiny_activity` — and **device leases** so concurrent workspaces do not evict each other ([docs/SHARED-DEVICE.md](docs/SHARED-DEVICE.md)) |
+| **Device** | `tiiny_status`, `tiiny_models`, `tiiny_load`, `tiiny_unload`, `tiiny_wifi`, `tiiny_jobs`, `tiiny_activity`, `tiiny_capabilities` — and **device leases** so concurrent workspaces do not evict each other ([docs/SHARED-DEVICE.md](docs/SHARED-DEVICE.md)) |
 | **Media** | `media_trace`, `media_svg_render`, `media_svg_animate`, `media_keyframes`, `media_assemble` on the host |
 
 Long jobs register with the harness job registry, so they show up in the Jobs

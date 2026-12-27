@@ -131,6 +131,39 @@ Two traps: **params are per stage** (`runtime_profile` on `texture` is a 400), a
 the service runs **one task at a time** (`SERVER_BUSY` otherwise). A shape task
 takes about 15 minutes on this device, most of it volume decoding.
 
+## Capability map: what is actually reachable
+
+The hub routes by capability — `/v1/<capability>/…` — and answers
+`No model serving <capability> is loaded` when nothing serves it. The trap is that
+**a model can be installed and running and still have no reachable endpoint**: the
+hub only *adapts* some capabilities. Verified on 0.1.64:
+
+| Capability | Endpoint | Adapted | Call shape |
+| --- | --- | --- | --- |
+| `chat` | `/v1/chat/completions` | yes | `messages: [{role, content}]` |
+| images | `/v1/images/generations` | yes | `prompt`, `size?` |
+| edits | `/v1/images/edits` | yes | multipart `image` + `prompt` |
+| speech | `/v1/audio/speech` | yes | `input` + (`voice` preset or `instructions`) |
+| transcriptions | `/v1/audio/transcriptions` | yes | multipart `file` |
+| embeddings | `/v1/embeddings` | yes | `input` string or array |
+| rerank | `/v1/rerank` | yes | `query` + `documents` |
+| videos | `/v1/videos` | yes | `prompt`, `width`/`height`, 5 s only |
+| 3D | `/v1/3d/tasks` | yes | multipart `stage` + image |
+| ocr | `/v1/ocr` | yes | image; needs a suitable model |
+| **svg** | `/v1/svg` | **no** | Unlimited-SVG runs and the route exists, but it reports no model serving `svg` |
+| **music** | `/v1/music`, `/v1/music/generations` | **no** | routes exist; always "no model serving music" |
+| **classifications** | `/v1/classifications` | **no** | `d3-lite` exposes only the vendor `systemone` capability |
+
+`tiiny_capabilities` answers this for the live device, per installed model, with the
+endpoint and the fields each one needs — ask it before building a call around a
+model whose type is ambiguous. A model whose capability has no adapter will fail
+every request no matter how it is asked; that is a property of this firmware's hub,
+not of the request.
+
+**Unlimited-SVG is its own thing**: it turns an image into vector shapes, so it is
+categorised as `Image-Text-to-Text` but supports neither chat nor vision. Do not
+call chat on it.
+
 **Video is a job queue, and it is slow.** `POST /v1/videos {prompt, model?}` answers
 `{id: "video_…", object: "video", model, status: "queued", progress, created_at,
 completed_at, expires_at, size, seconds, frames, fps, error, usage}`;

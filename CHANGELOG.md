@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.30.0] - 2026-12-26
+
+### Added
+
+- **`tiiny_capabilities`** — for every installed model: its capability, the hub
+  endpoint that serves it, the fields that endpoint needs, or why it has none. Ask
+  before building a call around a model whose type is ambiguous.
+- **[docs/API.md](docs/API.md) gains a capability map**: the verified endpoint for
+  each capability, its call shape, and which capabilities this firmware's hub
+  cannot route at all.
+- `npm run capabilities` — device-free checks over the mapping, in CI.
+
+### What the mapping found
+
+- **A model can be installed and running and still have no reachable endpoint.**
+  The hub only adapts a subset of the capabilities a model can claim. Verified:
+  `baidu/Unlimited-SVG` runs, `/v1/svg` exists, and every request answers "No
+  model serving svg is loaded". Music and `d3-lite` (vendor capability `systemone`)
+  behave the same way. No request shape can fix that — it is a property of the hub.
+- **Unlimited-SVG is not a text model.** It converts an image into vector shapes
+  and supports neither chat nor vision; the benchmark previously recorded it as a
+  chat model without a surface, which was the wrong diagnosis.
+- `rerank` and `ocr` are real adapters (they validate fields before model
+  resolution), so a reranking or OCR model would be usable without new plugin work.
+
 ## [0.29.0] - 2026-12-26
 
 ### Added

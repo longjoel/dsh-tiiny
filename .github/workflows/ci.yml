@@ -42,6 +42,10 @@ jobs:
       # refuses a load which would displace another session mid-render.
       - name: Device lease and guard
         run: npm run lease
+      # Capability → hub surface mapping: a model whose capability has no adapter
+      # must never be reported as callable.
+      - name: Capability map
+        run: npm run capabilities
       # Request shapes only — no device in CI. Live firmware behaviour is
       # `npm run drift` on a machine with a Tiiny attached.
       - name: Request-shape drift check

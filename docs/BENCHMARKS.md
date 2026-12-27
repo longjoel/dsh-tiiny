@@ -19,7 +19,7 @@ warm-up cost. Decode rate excludes the first-token period.
 | `Qwen/Qwen4-35B-A3B` | 36.6 GiB | 9.8 s | **61 ms** | **31.6 tok/s** |
 | `orcarouter/Qwen4-35B-A3B-Uncensored` | 36.8 GiB | 9.6 s | 309 ms | **33.0 tok/s** |
 | `google/gemma-4-26B-A4B-it` | 12.9 GiB | 10.4 s | 375 ms | 28.1 tok/s |
-| `baidu/Unlimited-SVG` | 3.2 GiB | 3.2 s | — | no chat surface on this firmware |
+| `baidu/Unlimited-SVG` | 3.2 GiB | 3.2 s | — | not a text model: it converts images to SVG, and its capability has no hub adapter |
 
 A 35B mixture-of-experts model at ~32 tok/s on a 48 GiB NPU, and a 13 GiB model at
 28 tok/s: on this device, **model size barely predicts speed**. The larger models
@@ -58,7 +58,7 @@ take a description and no speaker — asking for the wrong one returns
 | Model | Size | Load | Throughput |
 | --- | --- | --- | --- |
 | `Qwen/Qwen3-Embedding-0.6B` | 0.9 GiB | 2.2 s | **20.5 texts/s** (1024-d) |
-| `vllm-sr/d3-lite` | 1.1 GiB | 2.7 s | *not exposed*: capability `systemone`, no OpenAI surface |
+| `vllm-sr/d3-lite` | 1.1 GiB | 2.7 s | *not exposed*: capability `systemone`, no hub adapter |
 
 ## Not benchmarked here
 

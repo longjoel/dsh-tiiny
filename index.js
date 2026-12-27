@@ -3587,6 +3587,53 @@ function publicTiinyJob(entry) {
 // Model-facing tools
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Capability map: what each model can actually be called as
+// ---------------------------------------------------------------------------
+//
+// The hub routes by capability (`/v1/<capability>/...`) and answers
+// "No model serving <capability> is loaded" when nothing serves it. Crucially it
+// only *adapts* a subset of the capabilities a model can claim: an SVG model can
+// be running and still have no reachable endpoint. Knowing which is which is what
+// stops an agent calling chat on an image-to-SVG model.
+const MODEL_SURFACES = {
+  chat: { label: 'chat', endpoint: '/v1/chat/completions', call: 'messages: [{role, content}]', why: 'OpenAI chat completions' },
+  images: { label: 'image generation', endpoint: '/v1/images/generations', call: 'prompt, size?', why: 'text to image' },
+  edits: { label: 'image editing', endpoint: '/v1/images/edits', call: 'multipart: image + prompt', why: 'image to image' },
+  speech: { label: 'speech', endpoint: '/v1/audio/speech', call: 'input + (voice preset | instructions)', why: 'text to speech' },
+  transcriptions: { label: 'transcription', endpoint: '/v1/audio/transcriptions', call: 'multipart: file', why: 'speech to text' },
+  embeddings: { label: 'embeddings', endpoint: '/v1/embeddings', call: 'input (string or array)', why: 'text to vectors' },
+  rerank: { label: 'reranking', endpoint: '/v1/rerank', call: 'query + documents', why: 'reorder candidates' },
+  videos: { label: 'video', endpoint: '/v1/videos', call: 'prompt, width/height (LTX), 5 s only', why: 'text or image to video' },
+  threed: { label: '3D', endpoint: '/v1/3d/tasks', call: 'multipart: stage + image', why: 'image to mesh, staged' },
+  ocr: { label: 'OCR', endpoint: '/v1/ocr', call: 'image', why: 'text in images' },
+}
+// Capabilities the device can report but the hub has no adapter for.
+const UNADAPTED_CAPABILITIES = {
+  svg: 'image to vector (Unlimited-SVG) — the model runs, but no hub endpoint serves it',
+  music: 'music generation — the route exists but reports no model serving music',
+  classifications: 'text classification — exposed only through the vendor "systemone" capability',
+}
+
+/** Which hub surface, if any, can call this model. */
+function surfaceFor(meta, hub) {
+  const capability = (meta.capabilities ?? [])[0] ?? null
+  if (capability && UNADAPTED_CAPABILITIES[capability]) return { surface: null, capability, reason: UNADAPTED_CAPABILITIES[capability] }
+  if (hub && hub.supports_chat === true) return { surface: MODEL_SURFACES.chat, capability: capability ?? 'chat' }
+  const byType = {
+    'Text-to-Image': MODEL_SURFACES.images,
+    'Text-to-Video': MODEL_SURFACES.videos,
+    'Text-to-Speech': MODEL_SURFACES.speech,
+    ASR: MODEL_SURFACES.transcriptions,
+    'Text Embedding': MODEL_SURFACES.embeddings,
+    'Text Reranking': MODEL_SURFACES.rerank,
+    'Image-to-3D': MODEL_SURFACES.threed,
+    'Image-Text-to-Text': MODEL_SURFACES.chat,
+  }
+  const surface = byType[meta.type] ?? null
+  return surface ? { surface, capability } : { surface: null, capability, reason: `no hub adapter for "${meta.type}"` }
+}
+
 // Errors that mean "the device cannot answer right now" — a configuration gap,
 // an unreachable host, or an upstream 5xx — rather than a fault in this server.
 const DEVICE_UNAVAILABLE = /no tiiny device address|cannot reach tiiny|failed \(5\d\d\)|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|socket hang up/i
@@ -3753,6 +3800,8 @@ export const __jobTesting = { registerSpeechTools, startTiinyJob }
 export const __inboxTesting = { notifyBackgroundImage }
 
 export const __videoTesting = { runTextToVideo, VIDEO_PREFERENCE, rankVideoModels }
+
+export const __capabilityTesting = { surfaceFor, MODEL_SURFACES, UNADAPTED_CAPABILITIES }
 
 export const __leaseTesting = {
   conflictVerdict,
@@ -4153,6 +4202,56 @@ function writeCadExport(session, target, { part, size, view, scene }) {
 }
 
 export function apply(ctx, config = {}) {
+  registerGuarded(ctx.tools, config, textTool({
+    name: 'tiiny_capabilities',
+    description: 'Which models on the Tiiny can actually be called, and as what. '
+      + 'For every installed model: its capability, the hub endpoint that serves it, the fields that endpoint needs, or why it has none. '
+      + 'Ask this before calling a model whose type you are not sure about — an SVG or music model can be installed and running and still have no reachable endpoint.',
+    parameters: params({ view: { type: 'string', enum: ['installed', 'running'], description: 'Only show models that are currently loaded. Default installed.' } }),
+    async execute(args) {
+      const wanted = args.view === 'running' ? 'running' : 'installed'
+      const [installed, running, hubModels] = await Promise.all([
+        api(config, '/api/v1/models/'),
+        api(config, '/api/v1/models/running').catch(() => ({})),
+        call(config, '/v1/models', { host: 'openai.api.tiiny', timeoutMs: 8000 }).catch(() => null),
+      ])
+      const runningIds = (running?.instances?.running ?? []).map((m) => m.model_id)
+      const hubById = new Map((hubModels?.data ?? []).map((m) => [m.id, m]))
+      const rows = []
+      for (const meta of installed?.data ?? []) {
+        const loaded = runningIds.includes(meta.model_id)
+        if (wanted === 'running' && !loaded) continue
+        const mapped = surfaceFor(meta, hubById.get(meta.model_id) ?? null)
+        rows.push({
+          model: meta.model_id,
+          type: meta.type,
+          capability: mapped.capability,
+          loaded,
+          endpoint: mapped.surface?.endpoint ?? null,
+          call: mapped.surface?.call ?? null,
+          reason: mapped.reason ?? null,
+          sizeGiB: Number((meta.size / 2 ** 30).toFixed(1)),
+        })
+      }
+      const callable = rows.filter((r) => r.endpoint)
+      const notCallable = rows.filter((r) => !r.endpoint)
+      const lines = [`${rows.length} model(s), ${wanted}:`, '']
+      if (callable.length > 0) {
+        lines.push('Callable through the hub:')
+        for (const r of callable) {
+          lines.push(`- ${r.model}${r.loaded ? ' (running)' : ''}`)
+          lines.push(`    ${r.endpoint}  ·  ${r.call}`)
+        }
+      }
+      if (notCallable.length > 0) {
+        lines.push('')
+        lines.push('No hub endpoint — do not build a call around these:')
+        for (const r of notCallable) lines.push(`- ${r.model} — ${r.reason}`)
+      }
+      return { text: lines.join('\n'), models: rows }
+    },
+  }))
+
   registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_activity',
     description: 'Show what the Tiiny is doing right now and who is doing it: running models with their in-flight request counts, models loading, '
