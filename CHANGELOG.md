@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.0] - 2026-12-26
+
+### Added
+
+- **[docs/TOOLS.md](docs/TOOLS.md) — a per-tool reference generated from the
+  registered tools**: every description, parameter, type, deadline and return
+  field an agent actually sees. `npm run docs` regenerates it and
+  `npm run docs:check` fails CI if the page is stale, so the documentation cannot
+  drift from the code.
+- A **"Defaults when you leave an argument out"** table in the README: what each
+  tool does when a parameter is omitted, read from the code rather than intended.
+- `tiiny_embed` gained `dimensions` (the official API exposes it; Qwen3-Embedding
+  defaults to 1024).
+
+### Fixed
+
+- **Nine tools had no declared deadline**, including the media tools that encode
+  video and the Wi-Fi tool that can hang on a dropped network. Each now declares
+  one: media render 5 min, keyframes/animate/trace 15 min, assemble 30 min, CAD
+  10 min, Wi-Fi and unload 5 min.
+- **Five descriptions undersold their cost or risk.** `tiiny_load` now says how
+  long loading takes and that it may evict; `tiiny_unload` says it frees NPU and
+  releases the lease; `tiiny_wifi` warns that turning Wi-Fi off drops every
+  connection including this one; `tiiny_models` and `media_svg_render` say what
+  they are for.
+- **Dead code removed.** The instance-port 3D transport (`hunyuanInstance`,
+  `hunyuanStage`, `hunyuanCall`, `pollDeviceTask`, ~93 lines) became unreachable
+  when 3D moved to the hub and was only referencing itself. The drift check that
+  asserted it was updated to assert the staged protocol through the hub instead.
+
 ## [0.32.0] - 2026-12-26
 
 ### Added

@@ -144,9 +144,13 @@ const offlineChecks = {
     return { pass: ok, observed: ok ? 'image calls still target /v1/images/generations' : 'image call shape changed' }
   },
   async 'plugin-3d-staged-tasks'() {
+    // The staged protocol is unchanged; only the transport moved from instance
+    // ports (unreachable on some networks) to the hub's /v1/3d/tasks.
     const src = readFileSync(join(ROOT, 'index.js'), 'utf8')
-    const ok = /'\/v1\/tasks'/.test(src) && /stage/.test(src)
-    return { pass: ok, observed: ok ? '3D still uses staged /v1/tasks' : '3D task protocol changed' }
+    const usesHub = /hub3DStage/.test(src) || /\/v1\/3d\$\{path\}|'\/3d'/.test(src) || /hub3DCall/.test(src)
+    const stages = /stage: 'shape'/.test(src) && /stage: 'texture'/.test(src) && /stage: 'export'/.test(src)
+    const ok = usesHub && stages
+    return { pass: ok, observed: ok ? '3D still runs staged shape→texture→export tasks, through the hub' : '3D task protocol changed' }
   },
 }
 

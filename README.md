@@ -537,6 +537,37 @@ endpoint, so no second key or env file is needed. Edit the route's endpoint,
 display name, models, and capability metadata from **Settings → Models →
 Tiiny Pocket**.
 
+## Defaults when you leave an argument out
+
+Every tool works without optional arguments; this is what "omitted" means. Each
+row is read from the code, not from memory.
+
+| Tool | Omitted | Default |
+| --- | --- | --- |
+| `tiiny_image_generate` / `tiiny_image_edit` | `size` | Settings → Tiiny defaults for that model, else the model's own resolution |
+| | `model` | a loaded image model, preferring one that fits beside your chat model |
+| `tiiny_image_to_3d` / `tiiny_text_to_3d` | `quality` | Settings default, else the model's own profile |
+| | `model` | a running image-to-3D model (TRELLIS.2 is 5× faster than Hunyuan3D) |
+| `tiiny_text_to_video` | `width`/`height` | the model's canvas: LTX 768×512, Wan2.2 1280×704; a start frame forces 1344×768 |
+| | `model` | LTX, or whichever video model fits beside your chat model |
+| | `seconds` | 5 (the only duration the device declares) |
+| `tiiny_speech` | `format` | `wav` (Settings default applies) |
+| | `speed` | the model's own pace |
+| `tiiny_transcribe` | `save_path`, `language` | no file written; the model detects language |
+| `tiiny_embed` | `dimensions` | the model's native width (1024 for Qwen3-Embedding) |
+| | `save_path` | `tiiny-embeddings/<timestamp>.json` |
+| `tiiny_music` | `format` | `wav` |
+| `tiiny_vectorize` | `save_path` | `tiiny-vector/<timestamp>.svg` |
+| `tiiny_cad` | `unit` | metres; `view` = `quad`; `size` = 512 |
+| `media_svg_render` | `width` | 1024 |
+| `media_keyframes` | `width`, `fps`, `tween` | 512, 24, 0.5 s |
+| `media_svg_animate` | `width`, `fps`, `tween` | 512, 24, 0.5 s |
+| `media_assemble` | `width`, `height`, `fps`, `tween` | 1280×720, 30, 0.5 s |
+| every long tool | `background` | `true` (a job id), except image tools while your chat model is loaded |
+
+The full per-tool reference — every parameter, type, deadline and return field,
+generated from the code — is [docs/TOOLS.md](docs/TOOLS.md).
+
 ## Benchmarks
 
 Measured on the device, with the models actually installed — see

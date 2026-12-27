@@ -1396,21 +1396,6 @@ function renderImageResult(value) {
 
 const HUNYUAN_STAGE_TIMEOUT_MS = 20 * 60 * 1000
 
-/** The running instance port of the device's image-to-3D model, loading it if needed. */
-async function hunyuanInstance(config, signal, exec = null, force = false) {
-  const installed = (await api(config, '/api/v1/models/'))?.data ?? []
-  const candidates = installed.filter((m) => m.type === 'Image-to-3D')
-  if (candidates.length === 0) throw new Error('No image-to-3D model is downloaded on the device. Install Tencent/Hunyuan3d-2.1 from Settings → Tiiny.')
-  const state = await deviceModelState(config)
-  const meta = candidates.find((m) => state.runningIds.includes(m.model_id)) ?? candidates[0]
-  const loaded = await ensureModelLoaded(config, meta.model_id, [], { exec, intent: 'image' })
-  if (loaded.state !== 'ready') throw new Error(`Could not load ${meta.model_id}: ${loaded.error ?? 'unknown error'}`)
-  const after = await deviceModelState(config)
-  const instance = after.instances.find((i) => i.model_id === meta.model_id && i.status === 'running')
-  if (!instance?.port) throw new Error(`The device reports no running instance port for ${meta.model_id}.`)
-  return { model: meta.model_id, port: instance.port, evicted: loaded.evicted ?? [] }
-}
-
 // The same staged 3D API is also served through the management port's hub
 // (`POST /v1/3d/tasks`), with the device token instead of an instance port.
 // On this firmware the hub is the reachable path: instance ports can refuse
@@ -1429,7 +1414,9 @@ function hub3DCall(config, path, options = {}) {
   return call(config, `/v1/3d${path}`, { ...HUB_3D, timeoutMs: options.timeoutMs ?? 60000, ...options })
 }
 
-/** Submit one stage through the hub and wait for it; mirrors hunyuanStage. */
+/** Submit one stage through the hub and wait for it. The hub is the only
+ * transport: instance ports refuse connections on some networks, so the
+ * port-based path this replaced was unreachable and was removed. */
 async function hub3DStage(config, { stage, files = [], refs = {}, params: stageParams = {}, signal, onProgress, index = 1, total = 1 }) {
   if (process.env.TIINY_DEBUG_3D) console.error('[3d] submit', stage, 'fields=', JSON.stringify({ params: stageParams, input_refs: refs, files: files.map((f) => f.field) }).slice(0, 240))
   const form = multipartForm({
@@ -1489,40 +1476,6 @@ async function pollHub3DTask(config, taskId, { stage, index, total, onProgress, 
     }
     await sleep(3000)
   }
-}
-
-function hunyuanCall(config, port, path, options = {}) {
-  return call(config, path, { ...options, port, auth: false, timeoutMs: options.timeoutMs ?? 60000 })
-}
-
-/** Submit one pipeline stage and wait for it, returning its artifacts. */
-async function hunyuanStage(config, port, { stage, files = [], refs = {}, params: stageParams = {}, signal, onProgress, index = 1, total = 1 }) {
-  const form = multipartForm({
-    stage,
-    params: JSON.stringify(stageParams),
-    input_refs: JSON.stringify(refs),
-  }, files)
-  onProgress?.({ line: `${stage} queued · stage ${index}/${total}`, stage, index, total, percent: 0, eta: null })
-  let submitted
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      submitted = await hunyuanCall(config, port, '/v1/tasks', {
-        method: 'POST',
-        body: form.body,
-        headers: { 'Content-Type': form.contentType },
-        signal,
-      })
-      break
-    } catch (error) {
-      const busy = /\(429\)|SERVER_BUSY|service is busy/i.test(String(error?.message ?? error))
-      if (!busy || attempt >= 120 || signal?.aborted) throw error
-      onProgress?.({ line: `${stage}: waiting for the 3D service to free up · stage ${index}/${total}`, stage, index, total, percent: 0, eta: null })
-      await sleep(5000)
-    }
-  }
-  const taskId = submitted?.data?.task_id
-  if (!taskId) throw new Error(`Hunyuan3D ${stage} submit returned no task id: ${JSON.stringify(submitted).slice(0, 200)}`)
-  return await pollDeviceTask(config, port, taskId, { stage, index, total, onProgress, signal })
 }
 
 /** Grayscale mean and standard deviation of an image, in 0..1. */
@@ -3514,54 +3467,6 @@ function formatEta(ms) {
 }
 
 /**
- * Track one device task: poll it, publish a progress line with a live ETA into
- * the job projection, and return the settled artifacts.
- */
-async function pollDeviceTask(config, port, taskId, { stage, index, total, onProgress, signal, timeoutMs = HUNYUAN_STAGE_TIMEOUT_MS }) {
-  const started = Date.now()
-  let lastLine = ''
-  const deadline = started + timeoutMs
-  while (Date.now() < deadline) {
-    if (signal?.aborted) throw new Error('aborted')
-    const status = await call(config, `/v1/tasks/${taskId}`, { port, auth: false, timeoutMs: 15000, signal })
-    const data = status?.data ?? {}
-    // ETA only from reported step counts: many stages park at a coarse percent
-    // until they finish, and extrapolating from that produces nonsense
-    // (minutes of "ETA" on a 30-second stage).
-    const step = /step\s+(\d+)\s*\/\s*(\d+)/i.exec(data.message ?? '')
-    let fraction = null
-    let eta = null
-    if (step) {
-      fraction = Math.min(1, Number(step[1]) / Math.max(1, Number(step[2])))
-      const elapsed = Date.now() - started
-      if (fraction > 0.01 && fraction < 1) eta = (elapsed * (1 - fraction)) / fraction
-    } else if (typeof data.progress === 'number') {
-      fraction = Math.min(1, data.progress / 100)
-    }
-    const percent = fraction === null ? (data.progress ?? 0) : Math.round(fraction * 100)
-    const line = [
-      `${stage} ${percent}%`,
-      step ? `(${data.message.match(/step\s+\d+\s*\/\s*\d+/i)?.[0] ?? ''})` : null,
-      eta === null ? null : `ETA ${formatEta(eta)}`,
-      `stage ${index}/${total}`,
-    ].filter(Boolean).join(' · ')
-    if (line !== lastLine) {
-      lastLine = line
-      onProgress?.({ line, stage, index, total, percent, eta, message: data.message ?? null })
-    }
-    if (data.status === 'completed') {
-      const listed = await call(config, `/v1/tasks/${taskId}/artifacts`, { port, auth: false, timeoutMs: 15000, signal })
-      return { taskId, artifacts: listed?.data?.artifacts ?? [] }
-    }
-    if (data.status === 'failed' || data.error) {
-      throw new Error(`Hunyuan3D ${stage} failed: ${data.error ?? data.message ?? 'unknown error'}`)
-    }
-    await sleep(2500)
-  }
-  throw new Error(`Hunyuan3D ${stage} timed out after ${Math.round(timeoutMs / 60000)} minutes.`)
-}
-
-/**
  * Register long work as a background job when the platform provides a job
  * registry; otherwise run it detached with the same tracked progress. Returns
  * the tracked job id immediately.
@@ -3957,7 +3862,7 @@ function formatRunning(running) {
 }
 
 /** Test-only introspection of the job mirror, ETA formatter, and image pre-passes. */
-export const __testing = { formatEta, tiinyJobs, startTiinyJob, pollDeviceTask, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext, cleanupAudit, imageModelSummary, PLUGIN_VERSION }
+export const __testing = { formatEta, tiinyJobs, startTiinyJob, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext, cleanupAudit, imageModelSummary, PLUGIN_VERSION }
 
 /** Speech tool registration, exported so a test can run it against a real job registry. */
 export const __jobTesting = { registerSpeechTools, startTiinyJob }
@@ -4484,6 +4389,7 @@ export function apply(ctx, config = {}) {
     parameters: params({
       texts: { type: 'array', items: { type: 'string' }, description: 'Texts to embed (one vector each).' },
       model: { type: 'string', description: 'Embedding model id. Omit to use whatever embedding model is running, else the first installed.' },
+      dimensions: { type: 'integer', description: 'Output vector dimensions, when the model supports truncating (Qwen3-Embedding defaults to 1024).' },
       compare: { type: 'boolean', description: 'Also return a cosine similarity matrix between the texts.' },
       save_path: { type: 'string', description: 'Where to write the vectors as JSON. Omit for tiiny-embeddings/<timestamp>.json.' },
     }, ['texts']),
@@ -4521,7 +4427,9 @@ export function apply(ctx, config = {}) {
       const loaded = await ensureModelLoaded(config, wanted.model_id, [], { exec, intent: 'embeddings' })
       if (loaded.state !== 'ready') throw new Error(`Could not load ${wanted.model_id}: ${loaded.error ?? 'unknown error'}`)
       const response = await call(config, '/v1/embeddings', {
-        method: 'POST', host: 'openai.api.tiiny', body: { model: wanted.model_id, input: texts }, signal: exec.signal, timeoutMs: 300000,
+        method: 'POST', host: 'openai.api.tiiny',
+        body: { model: wanted.model_id, input: texts, ...(args.dimensions ? { dimensions: Number(args.dimensions) } : {}) },
+        signal: exec.signal, timeoutMs: 300000,
       })
       const vectors = (response?.data ?? []).map((row) => row.embedding)
       if (vectors.length !== texts.length) throw new Error(`The device returned ${vectors.length} vectors for ${texts.length} texts.`)
@@ -4754,7 +4662,9 @@ export function apply(ctx, config = {}) {
 
   registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_models',
-    description: 'List Tiiny models. view=installed (default) lists downloaded models, store lists the online catalogue, running lists loaded instances.',
+    description: 'List models. view=installed (default) shows what is downloaded with size and declared NPU share, '
+      + 'store shows the online catalogue, running shows what is in memory with its port and in-flight requests. '
+      + 'Cheap and read-only. To learn which endpoint a model can be called on, use tiiny_capabilities.',
     parameters: params({
       view: { type: 'string', enum: ['installed', 'store', 'running'], description: 'Which model list to return. Defaults to installed.' },
       limit: { type: 'number', description: 'Maximum store entries to print. Defaults to 40.' },
@@ -4774,7 +4684,10 @@ export function apply(ctx, config = {}) {
   registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_load',
     timeoutMs: 1800000,
-    description: 'Load a downloaded Tiiny model into NPU memory. Loading runs asynchronously; use tiiny_status to watch progress.',
+    description: 'Load a downloaded model into NPU memory. Measured: 2-4 s for a small model, ~10 s for a 35B one, ~60 s for a 45 GiB one; '
+      + 'weights stay in page cache, so reloading is usually faster than the first load. '
+      + 'If the model does not fit, the device evicts something to make room; this call refuses when that something is another session\'s work '
+      + 'or the model running this conversation, unless force: true. Watch progress with tiiny_status or tiiny_activity.',
     parameters: params({ model: { type: 'string', description: 'Model id, for example Qwen/Qwen3.6-35B-A3B.' } }, ['model']),
     async execute(args) {
       const model = String(args.model ?? '').trim()
@@ -4787,7 +4700,9 @@ export function apply(ctx, config = {}) {
 
   registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_unload',
-    description: 'Unload a running Tiiny model by id, or pass model="all" to unload every loaded model.',
+    timeoutMs: 300000,
+    description: 'Unload a model by id, or model="all" to unload everything, freeing its NPU share immediately - this is how you make room. '
+      + 'Unloading releases this session\'s lease, so other agents stop being blocked by it. Installed models are only evicted from memory, never deleted.',
     parameters: params({ model: { type: 'string', description: 'Model id to unload, or "all".' } }, ['model']),
     async execute(args, exec) {
       const model = String(args.model ?? '').trim()
@@ -4809,7 +4724,10 @@ export function apply(ctx, config = {}) {
 
   registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_wifi',
-    description: 'Inspect or toggle Tiiny Wi-Fi. action=status|on|off|disconnect. Joining a new network must be done interactively with `tiiny wifi connect` in a terminal.',
+    timeoutMs: 300000,
+    description: 'Inspect or toggle the device Wi-Fi: action=status (read-only), on, off, disconnect. '
+      + 'Caution: turning Wi-Fi off or disconnecting drops every connection to the device, including this one, until it is reachable again. '
+      + 'Joining a new network needs `tiiny wifi connect` in a terminal, because it prompts for a password.',
     parameters: params({
       action: { type: 'string', enum: ['status', 'on', 'off', 'disconnect'], description: 'Wi-Fi action to perform.' },
     }, ['action']),
@@ -4910,6 +4828,7 @@ export function apply(ctx, config = {}) {
 
   registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_cad',
+    timeoutMs: 600000,
     description: 'Model a 3D part locally with Sculta-Pipe; no device and no GPU involved. '
       + 'code is a Sculta-Pipe script such as "part = box(4, 2, 0.4) | cut(cyl(0.5, 1))"; the scene persists between calls in this conversation. '
       + 'out[] writes .glb/.step/.3mf/.stl/.obj/.svg/.png files. '
@@ -4955,6 +4874,7 @@ export function apply(ctx, config = {}) {
 
   registerGuarded(ctx.tools, config, textTool({
     name: 'tiiny_cad_inspect',
+    timeoutMs: 300000,
     description: 'Inspect the local Sculta CAD scene: geometric facts for one part (planes, bores, symmetry, wall thickness), '
       + 'the craftsmanship lint with its assembly contact graph, the scene invariants, or a Sculta-Pipe language reference. '
       + 'With no arguments it reports the whole scene.',
@@ -5488,6 +5408,7 @@ export function apply(ctx, config = {}) {
 
     registerGuarded(child.tools, config, {
       name: 'media_trace',
+      timeoutMs: 900000,
       description: 'Trace a raster image into a clean SVG vector (color via vtracer, monochrome line art via potrace). '
         + 'Saves the .svg and shows a rasterized preview inline. Good first step for logos, icons, and line art before animating.',
       parameters: params({
@@ -5551,8 +5472,9 @@ export function apply(ctx, config = {}) {
 
     registerGuarded(child.tools, config, {
       name: 'media_svg_render',
-      description: 'Rasterize an SVG (inline SVG text or a file) to PNG at a chosen width. '
-        + 'Use it to preview SVG you authored, or to turn SVG into raster keys for animation and video.',
+      timeoutMs: 300000,
+      description: 'Rasterize inline SVG text or an .svg file to PNG at a chosen width, on the host (rsvg-convert, ImageMagick fallback). '
+        + 'Use it to preview an SVG you authored or generated, or to turn vectors into raster keys for animation and video. Seconds, not minutes.',
       parameters: params({
         svg: { type: 'string', description: 'Inline SVG markup. Alternative to svg_path.' },
         svg_path: { type: 'string', description: 'Path to an .svg file, absolute or relative to the working directory.' },
@@ -5589,6 +5511,7 @@ export function apply(ctx, config = {}) {
 
     registerGuarded(child.tools, config, {
       name: 'media_svg_animate',
+      timeoutMs: 900000,
       description: 'Animate an SVG: per-element keyframe tracks (translate x/y, rotate degrees, scale, opacity) plus stroke draw-on, '
         + 'with easing and looping. Produces a standards-based animated .svg (SMIL) for the web AND a rendered GIF/MP4 preview shown inline. '
         + 'Elements are addressed by their id attribute; give elements ids when authoring SVG.',
@@ -5683,6 +5606,7 @@ export function apply(ctx, config = {}) {
 
     registerGuarded(child.tools, config, {
       name: 'media_keyframes',
+      timeoutMs: 900000,
       description: 'Assemble a keyframe sequence (images or SVGs, e.g. drawn keys or image-model generations) into an animated GIF/MP4 '
         + 'with per-key hold times and crossfade tweening. Optionally also emits a sprite sheet. Shows a preview inline.',
       parameters: params({
@@ -5764,6 +5688,7 @@ export function apply(ctx, config = {}) {
 
     registerGuarded(child.tools, config, {
       name: 'media_assemble',
+      timeoutMs: 1800000,
       description: 'Build a video timeline from clips and stills: per-clip duration, Ken Burns drift on images, crossfades, '
         + 'optional audio track and subtitle burn-in. Returns the MP4 path and duration with an inline preview frame. '
         + 'The glue for storybooks, slideshows, and lyric videos.',
