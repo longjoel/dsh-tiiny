@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.29.0] - 2026-12-26
+
+### Added
+
+- **A benchmark harness and a measured baseline** (`npm run bench`, tiered
+  `chat` / `small` / `image` / `heavy`). It reads what is installed, unloads models
+  between runs so load times are honest, retries a dropped connection rather than
+  recording it as a model failure, and writes `bench/bench-<utc>.json` so numbers
+  can be compared across firmware updates.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — the results on firmware 0.1.64 with
+  all 19 installed models, and the method behind them.
+
+### What the first run showed
+
+- **Size barely predicts speed here.** `Qwen4-35B-A3B` (36.6 GiB) decodes at
+  31.6 tok/s with a 61 ms first token; `gemma-4-26B-A4B-it` (12.9 GiB) manages
+  28.1 tok/s. Both are MoE, and larger models load as fast.
+- **`Z-Image-Turbo` is 4× the next image model**: 30.5 s per 1024² image versus
+  124 s for `Qwen-Image-2.1` and 196–251 s for the uncensored quantized build.
+- **`supertonic-3` is 4.5× faster than the design model** for the same line
+  (57.7 vs 12.9 chars/s), at 0.2 GiB against 3.2 GiB.
+- Two models expose no OpenAI surface at all on this firmware: `d3-lite`
+  (capability `systemone`) and, as already documented, music.
+
 ## [0.28.0] - 2026-12-26
 
 ### Added

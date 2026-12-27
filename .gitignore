@@ -25,3 +25,6 @@ test/*.html
 
 # Another agent works in this checkout; keep its model artifacts out of the plugin.
 furniture/
+
+# Benchmark output is evidence, not source; keep the runs out of git.
+bench/

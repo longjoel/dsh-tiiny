@@ -532,6 +532,30 @@ endpoint, so no second key or env file is needed. Edit the route's endpoint,
 display name, models, and capability metadata from **Settings → Models →
 Tiiny Pocket**.
 
+## Benchmarks
+
+Measured on the device, with the models actually installed — see
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the full tables and method.
+
+| Model | Size | Measured |
+| --- | --- | --- |
+| `Qwen4-35B-A3B` | 36.6 GiB | **31.6 tok/s**, first token in 61 ms |
+| `Z-Image-Turbo` | 9.5 GiB | **30.5 s** per 1024² image |
+| `Qwen-Image-2.1` | 14.5 GiB | 124 s per 1024² image |
+| `supertonic-3` | 0.2 GiB | **57.7 chars/s** of speech |
+| `Qwen3-ASR-1.7B` | 5.8 GiB | **15.7× realtime** transcription |
+| `Qwen3-Embedding-0.6B` | 0.9 GiB | **20.5 texts/s** |
+
+```sh
+npm run bench -- --tier chat      # text models
+npm run bench -- --tier small     # embeddings, ASR, TTS
+npm run bench -- --tier image     # image models
+npm run bench -- --all            # everything, including slow video
+```
+
+Each run writes `bench/bench-<utc>.json` so numbers can be compared over time and
+across firmware updates.
+
 ## Tools
 
 | Tool | What it does |

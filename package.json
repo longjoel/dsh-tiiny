@@ -1,6 +1,6 @@
 {
   "name": "dsh-tiiny",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "description": "Manage a Tiiny Pocket device from DeepSeek Harness: status, models, image/3D/voice generation, and a Settings panel.",
   "type": "module",
   "main": "index.js",
@@ -81,7 +81,8 @@
     "inbox": "node test/inbox.mjs",
     "cad": "node test/cad.mjs",
     "video": "node test/video.mjs",
-    "lease": "node test/lease.mjs"
+    "lease": "node test/lease.mjs",
+    "bench": "node scripts/bench.mjs"
   },
   "devDependencies": {
     "sculta-3d": "^0.4.6"
