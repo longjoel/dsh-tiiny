@@ -1,45 +1,62 @@
 # dsh-tiiny
 
-**Twenty-eight agent tools for a Tiiny Pocket, wired into DeepSeek Harness.**
-Describe a voice and keep it. Generate and edit images on the NPU. Turn a picture
-into a 3D model, a song into a file, an image into an SVG. All of it runs on the
-device: no API keys, no per-token bill.
+**Your Tiiny Pocket, as tools an agent can use.** Images, 3D models, video, voice,
+music and vector art — from a normal conversation in [DeepSeek Harness](https://github.com/deepseek-ai),
+running entirely on your own device. No API keys, no per-token bill, nothing leaves
+the machine.
 
-![A snow globe diorama: walnut base, snow mound, fir tree with a gold star, drifting snow — modelled and rendered on the host in under a second](docs/media/snow-globe.png)
+![A snow globe: walnut base, snow mound, fir tree with a gold star, drifting snow — modelled and rendered on the host](docs/media/snow-globe.png)
 
-## What's new in 0.37
+Work with an agent that can tell you are making something rather than fixing
+something. It generates a still, shows it to you, and asks whether that is the
+direction — then carries the result into a 3D model, a clip, or a song.
 
-A holiday point release, because two days of work produced more than changelog
-lines can carry. The snow globe above is `tiiny_cad`, the carol beside it
-([`snow-globe-carol.mp3`](docs/media/snow-globe-carol.mp3)) is `tiiny_music`, and
-neither touched a network.
+## Start here
 
-| | |
-| --- | --- |
-| **Every model category is callable** | 28 tools reach all 19 installed models. Music, image→SVG and Jev classification were documented as "unreachable" for two releases; the official reference showed the endpoints, and they work: a song in 62 s, an editable SVG in 9 s, a routing decision with probabilities in 1 s |
-| **Everything previews** | `.glb` in an interactive 3D viewer, `.mp4`/`.wav`/`.mp3` with players, `.svg`/`.png` as images, `.json`/`.txt` as text — in the document pane, not a path in a result |
-| **A creative mode** | the `creative` preset asks about taste before spending on it, and prefers the device over any other media plugin |
-| **Files that name themselves** | `brass-desk-lamp-green-shade-3f9a2c.png` instead of a timestamp; every asset recorded under `.tiiny-assets/` with provenance, deduped by content, rejectable with a reason |
-| **A shared device that behaves** | leases say who holds what, a load that would displace another session is refused, and the model running your conversation is never evicted — it is suspended and resumed instead |
-| **Measured, not guessed** | TRELLIS.2 renders a textured GLB in 105 s against Hunyuan3D's 543 s; `Qwen4-35B` decodes 31.6 tok/s; `Z-Image` draws 1024² in 30 s. `npm run bench` re-measures it all |
-
-Ask for a voice described in words and keep it. Turn a photo into a textured 3D
-model, a prompt into a 5-second clip, an image into editable vector art, or a
-caption into a song. Nothing leaves the machine, and nothing a tool produces is
-just a path in a result — see [File previews](#file-previews).
-
-This is a plugin, not a standalone app: it gives [DeepSeek Harness](https://github.com/deepseek-ai)
-the tools and a Settings page to drive one Tiiny Pocket device — models,
-images, 3D, speech, and host-side media — from a conversation.
+You need two things: a Tiiny Pocket on your network, and DeepSeek Harness.
 
 ```sh
+# 1. add the plugin
 dsh plugin --profile web add github:longjoel/dsh-tiiny
 ```
 
-The CAD tools (`tiiny_cad`, `tiiny_cad_inspect`) additionally need
-[Sculta](https://github.com/wrong-nebula/sculta), which is an **optional peer
-dependency**: install it where the plugin runs with `npm install sculta-3d`.
-Everything else works without it.
+```sh
+# 2. point it at your device, once
+tiiny login            # or: dsh settings → Tiiny → Connection
+```
+
+Reload the web page. The **Tiiny** Settings section, the conversation tool views and
+the `creative` agent preset appear. Then try any of these in a session:
+
+| Say something like | What comes back |
+| --- | --- |
+| "Draw a brass desk lamp with a green glass shade on a white table" | a 1024² image in about 30 s, shown inline |
+| "Make that lamp into a 3D model I can spin" | a textured GLB in the 3D viewer, ~105 s |
+| "Describe a voice — warm, sixties, slow — and read this paragraph" | audio you can play and reuse by name |
+| "Write a two-line carol about the lamp and sing it" | a song file, about a minute |
+| "Turn my logo into editable SVG" | layered vector art in ~9 seconds |
+
+Nothing you make is anonymous: files are named from your prompt
+(`brass-desk-lamp-green-shade-3f9a2c.png`), recorded with what made them, and
+openable in the preview pane rather than handed to you as a path.
+
+## Before you start: what to expect
+
+Being straight about the device's shape, because it decides how you work:
+
+- **It is one machine.** Video wants most of the NPU, so a 5-second clip takes
+  minutes and the device is busy meanwhile. Images are seconds. Iterate on stills.
+- **Video is fixed-length.** The device declares 5-second canvases only; pacing
+  belongs to the edit.
+- **Music needs words.** The installed `text2music` models take lyrics, not just a
+  caption. Public-domain words work fine.
+- **Some models are installed but unreachable.** The firmware's hub only exposes
+  some capabilities; the plugin tells you which, per model, with
+  `tiiny_capabilities` — rather than letting a call fail mysteriously.
+- **Others may be using it.** If a second agent session shares the device, the
+  plugin says who holds what and refuses to evict their work.
+
+## What's in the box
 
 | | |
 | --- | --- |
@@ -64,20 +81,19 @@ speech never evicts a model another agent loaded.
 
 ![Models and storage grid](docs/images/models-grid.png)
 
-### What works, and what doesn't
+### What still does not work
 
-Honest status, since a device firmware sets the ceiling:
+The firmware sets these ceilings, not the plugin:
 
-- ✅ Voice design from a description, saved and reused by name; presets.
-- ✅ Image generation and editing, image-to-3D, video assembly, vectorization.
-- ✅ Described voices need a **running** voice-design model; the Settings Models
-  card shows what is running, loaded, or installed.
-- ❌ **Voice cloning from a reference clip** — this firmware only takes a speaker
-  name, so the plugin refuses a clip request with an explanation instead of
-  speaking it in the wrong voice.
-- ⚠️ **Speed** is honored only by Supertonic; the Qwen3 TTS runtimes accept and
-  ignore it.
-- ⚠️ `0.x` while the API settles. See [CHANGELOG.md](CHANGELOG.md).
+- ❌ **Voice cloning from a reference clip.** This firmware takes a speaker name,
+  not a clip, so the plugin refuses the request with an explanation instead of
+  speaking in the wrong voice.
+- ⚠️ **Speech speed** is honoured only by Supertonic; the Qwen3 TTS runtimes accept
+  and ignore it.
+- ⚠️ **Music** needs lyrics on `text2music` models, and the plugin says so instead
+  of failing quietly.
+- ⚠️ Still `0.x` while the device API settles — [CHANGELOG.md](CHANGELOG.md) has
+  every change, including the ones that were wrong.
 
 ### Troubleshooting
 
@@ -772,6 +788,9 @@ dsh plugin --profile web add ./dsh-tiiny-plugin
 Or from the repository once published: `dsh plugin --profile web add github:<owner>/dsh-tiiny`.
 After installing, reload the web page so the **Tiiny** Settings section and the
 conversation tool views register.
+
+Recent changes are in [CHANGELOG.md](CHANGELOG.md); the per-tool reference is
+[docs/TOOLS.md](docs/TOOLS.md), generated from the tools themselves.
 
 Coding against the device directly? [docs/API.md](docs/API.md) maps the three
 Tiiny APIs (management, hub, per-model instance ports), which modality works on

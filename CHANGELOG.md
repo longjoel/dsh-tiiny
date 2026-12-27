@@ -23,6 +23,14 @@ can carry, so the highlights are in the README under **What's new in 0.37**.
   the tool says the model needs lyrics and shows the shape to pass. A song with
   lyrics generated in **62 s**.
 
+### Documentation
+
+- The README now opens the way a new user needs it to: what the plugin is for, the
+  two commands to install and connect, five things to try with what each returns,
+  and an honest list of what the device cannot do before they hit it. The
+  release-highlights table moved out of the opening — it read like a changelog, not
+  like an invitation.
+
 ### The short version of the last two days
 
 28 tools reaching every installed model category, previews for every output type,
