@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.0] - 2026-12-26
+
+### Added
+
+- **`tiiny_transcribe`** — speech to text on the device (Qwen3-ASR and similar).
+  Verified with a TTS→ASR round trip: a sentence spoken by `supertonic-3` came back
+  word for word. About 16× realtime.
+- **`tiiny_embed`** — text to vectors, with a file of the raw vectors and an
+  optional cosine similarity matrix. Verified semantically: "a red apple" vs "a
+  green apple" scores 0.87, against "a diesel engine" 0.46.
+
+### Fixed
+
+- **`tiiny_image_to_3d` used the instance-port transport**, which refuses
+  connections on this network, so image→3D failed outright while text→3D worked.
+  It now uses the hub, like text→3D.
+- **The 3D pipeline assumed one model's dialect.** Stage params *and* input
+  reference names differ per model — `hunyuan3d` texture wants the image and a
+  `mesh` ref, `trellis2` texture rejects the image and needs `shape_artifact` —
+  and each rejection states only one thing at a time. The pipeline now adapts:
+  it parses the device's `allowed=[…]` lists, tries reference names in order,
+  treats `Missing stage input` as a hint to try the next, and drops the image
+  upload for stages that refuse it. `TIINY_DEBUG_3D=1` logs every submission.
+
+### Measured
+
+- **Wan2.2 video works, and beats LTX where it matters.** Its only canvas is
+  1280×704 (the device rejects anything else with "unsupported frame bucket"), and
+  a 5 s clip takes **291 s** at **32% NPU** — against LTX's 480 s at 1344×768 and
+  46%. For offline use that difference decides whether the chat model can stay
+  loaded: 48% + 32% fits, 48% + 46% does not. Video model choice is now fit-aware,
+  like image model choice.
+- **Both image-to-3D models now work.** Same 512² input: `TRELLIS.2-4B` → textured
+  GLB in **105 s** (8 MB, 68,778 vertices); `Hunyuan3d-2.1` → **543 s** (11.2 MB).
+  TRELLIS is five times faster and was unreachable before this release.
+
 ## [0.30.0] - 2026-12-26
 
 ### Added

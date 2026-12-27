@@ -1427,6 +1427,7 @@ function hub3DCall(config, path, options = {}) {
 
 /** Submit one stage through the hub and wait for it; mirrors hunyuanStage. */
 async function hub3DStage(config, { stage, files = [], refs = {}, params: stageParams = {}, signal, onProgress, index = 1, total = 1 }) {
+  if (process.env.TIINY_DEBUG_3D) console.error('[3d] submit', stage, 'fields=', JSON.stringify({ params: stageParams, input_refs: refs, files: files.map((f) => f.field) }).slice(0, 240))
   const form = multipartForm({
     stage,
     params: JSON.stringify(stageParams),
@@ -1574,7 +1575,88 @@ async function isolateLocally(dir, inputPath) {
  * subject isolation (device background stage, local fallback), then a square
  * white matte. Returns prepared PNG bytes plus notes describing what changed.
  */
-async function prepare3DInput(config, port, dir, { image, mediaType, name, signal, onProgress }) {
+/**
+ * Run a 3D stage, falling back to no params when the model rejects them.
+ *
+ * Stage params are model-specific as well as stage-specific: `hunyuan3d` takes
+ * `runtime_profile` on shape, `trellis2` takes `shape_steps`/`sparse_steps` and
+ * rejects the former outright. Rather than hard-code one model's dialect, try the
+ * preferred params and retry bare, which every pipeline accepts.
+ */
+function allowedList(message, label) {
+  const match = new RegExp(`${label}=\\[([^\\]]*)\\]`).exec(String(message))
+  if (!match) return null
+  return match[1].split(',').map((x) => x.trim().replace(/['"]/g, '')).filter(Boolean)
+}
+
+/**
+ * Run a 3D stage, adapting to what this model actually accepts.
+ *
+ * Stage params AND input references are model-specific: `hunyuan3d` takes
+ * `runtime_profile` on shape and a `mesh` reference on texture, while `trellis2`
+ * takes `shape_steps` and accepts only `geometry_artifact`/`mesh_glb`/
+ * `shape_artifact`. The device names the allowed set in its own rejection, so
+ * parse it and retry rather than hard-coding one vendor's dialect.
+ */
+/**
+ * Run one stage attempt. Some models take the source image on a stage and some do
+ * not — `hunyuan3d` texture wants it, `trellis2` texture rejects it outright — so
+ * a rejected upload is retried without the files rather than failing the pass.
+ */
+async function attemptStage(stage, options) {
+  try {
+    return await stage(options)
+  } catch (error) {
+    const message = String(error?.message ?? error)
+    if (/Unsupported inputs/i.test(message) && /'image'/.test(message) && (options.files?.length ?? 0) > 0) {
+      if (process.env.TIINY_DEBUG_3D) console.error('[3d]', options.stage, 'retrying without files; refs =', Object.keys(options.refs ?? {}).join(','))
+      return await stage({ ...options, files: [] })
+    }
+    throw error
+  }
+}
+
+async function stageTolerant(stage, options, notes, refCandidates = null) {
+  try {
+    return await attemptStage(stage, options)
+  } catch (error) {
+    const message = String(error?.message ?? error)
+    if (!/Unsupported params|Unsupported inputs|Unknown input reference field|Missing stage input|INVALID_REQUEST/i.test(message)) throw error
+    const next = { ...options }
+    let changed = false
+    if (options.params && Object.keys(options.params).length > 0 && /Unsupported params/i.test(message)) {
+      const allowed = allowedList(message, 'allowed params')
+      const kept = allowed ? Object.fromEntries(Object.entries(options.params).filter(([key]) => allowed.includes(key))) : {}
+      next.params = kept
+      notes?.push(`${options.stage}: this model does not accept ${Object.keys(options.params).join(', ')}; ran with ${Object.keys(kept).length ? Object.keys(kept).join(', ') : 'defaults'}.`)
+      changed = true
+    }
+    // Input names differ per model, and a wrong one only says "unknown field", not
+    // what is allowed. Try the plausible names in order; each rejection is a fast 400.
+    if (refCandidates && /Unsupported inputs|Unknown input reference field|Missing stage input/i.test(message)) {
+      const allowed = allowedList(message, 'allowed')
+      const rejected = /Unknown input reference field: (\w+)/.exec(message)?.[1] ?? null
+      const candidates = allowed
+        ? refCandidates.filter((refs) => Object.keys(refs).every((key) => allowed.includes(key)))
+        : refCandidates.filter((refs) => !refs[rejected])
+      for (const refs of candidates) {
+        try {
+          if (process.env.TIINY_DEBUG_3D) console.error('[3d]', options.stage, 'trying', Object.keys(refs).join(','))
+          const result = await attemptStage(stage, { ...options, refs })
+          notes?.push(`${options.stage}: this model names the input ${Object.keys(refs).join(', ')}.`)
+          return result
+        } catch (retryError) {
+          if (process.env.TIINY_DEBUG_3D) console.error('[3d]', options.stage, Object.keys(refs).join(','), 'FAILED:', String(retryError?.message ?? retryError).slice(0, 150))
+          if (!/Unsupported inputs|Unknown input reference field|Missing stage input|INVALID_REQUEST/i.test(String(retryError?.message ?? retryError))) throw retryError
+        }
+      }
+      if (!changed) throw error
+    } else if (!changed) throw error
+    return await stage(next)
+  }
+}
+
+async function prepare3DInput(config, stage, dir, { image, mediaType, name, signal, onProgress }) {
   const notes = []
   const sourcePath = join(dir, 'source.png')
   writeFileSync(sourcePath, image)
@@ -1588,7 +1670,7 @@ async function prepare3DInput(config, port, dir, { image, mediaType, name, signa
   let subjectPath = normalized.path
   let isolatedBy = null
   try {
-    const background = await hunyuanStage(config, port, {
+    const background = await stage({
       stage: 'background',
       files: [{ field: 'image', name: 'normalized.png', mediaType: 'image/png', data: readFileSync(normalized.path) }],
       params: { return_mask: true },
@@ -1666,18 +1748,32 @@ function pickArtifact(artifacts, type) {
  * Run the full image-to-3D pipeline: shape → texture → export, and download the
  * painted GLB. Returns the mesh bytes plus per-stage task ids for provenance.
  */
-async function runImageTo3D(config, { image, mediaType, name, quality, signal, onProgress, preprocess = true, exec = null, force = false }) {
-  const { model, port, evicted } = await hunyuanInstance(config, signal, exec, force)
+async function runImageTo3D(config, { image, mediaType, name, quality, signal, onProgress, preprocess = true, exec = null, force = false, model = null }) {
+  // Any installed image-to-3D model, whichever runs first; the hub carries the
+  // staged pipeline, so no instance port is needed (they can refuse connections).
+  const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+  const candidates = installed.filter((m) => m.type === 'Image-to-3D' || (m.capabilities ?? []).includes('3d'))
+  if (candidates.length === 0) throw new Error('No image-to-3D model is downloaded. Install Tencent/Hunyuan3d-2.1 or microsoft/TRELLIS.2-4B from Settings → Tiiny.')
+  const state = await deviceModelState(config)
+  const wanted = model
+    ? candidates.find((m) => m.model_id === model)
+    : (candidates.find((m) => state.runningIds.includes(m.model_id)) ?? candidates[0])
+  if (!wanted) throw new Error(`${model} is not an installed image-to-3D model. Installed: ${candidates.map((m) => m.model_id).join(', ')}.`)
+  const loaded = await ensureModelLoaded(config, wanted.model_id, [], { exec, intent: '3d', force, allowSwap: true })
+  if (loaded.state !== 'ready') throw new Error(`Could not load ${wanted.model_id}: ${loaded.error ?? 'unknown error'}`)
   const notes = []
-  if (evicted.length) notes.push(`The device unloaded ${evicted.join(', ')} to make room for ${model}.`)
-  const stageParams = quality ? { inference_quality: quality, asset_quality: quality } : {}
+  if (loaded.evicted?.length) notes.push(`The device unloaded ${loaded.evicted.join(', ')} to make room for ${wanted.model_id}.`)
+
+  const stage = (options) => hub3DStage(config, options)
+  // Each stage validates its own params; runtime_profile belongs to shape only.
+  const shapeParams = quality ? { runtime_profile: quality } : {}
 
   const dir = mediaTemp()
   let prepared
   try {
     if (preprocess) {
       onProgress?.({ line: 'preparing image · stage 1/4', stage: 'prepare', index: 1, total: 4, percent: 0, eta: null })
-      prepared = await prepare3DInput(config, port, dir, { image, mediaType, name, signal, onProgress })
+      prepared = await prepare3DInput(config, stage, dir, { image, mediaType, name, signal, onProgress })
       notes.push(...prepared.notes)
     } else {
       prepared = { data: image, mediaType, name }
@@ -1692,46 +1788,46 @@ async function runImageTo3D(config, { image, mediaType, name, quality, signal, o
   const total = preprocess ? 4 : 3
   const offset = preprocess ? 1 : 0
 
-  const shape = await hunyuanStage(config, port, { stage: 'shape', files: [imageFile], params: stageParams, signal, onProgress, index: 1 + offset, total })
+  const shape = await stageTolerant(stage, { stage: 'shape', files: [imageFile], params: shapeParams, signal, onProgress, index: 1 + offset, total }, notes)
   const shapeMesh = pickArtifact(shape.artifacts, 'shape')
-  if (!shapeMesh) throw new Error('Hunyuan3D shape stage produced no mesh artifact.')
+  if (!shapeMesh) throw new Error(`${wanted.model_id} shape stage produced no mesh artifact.`)
 
-  const texture = await hunyuanStage(config, port, {
+  const texture = await stageTolerant(stage, {
     stage: 'texture',
     files: [imageFile],
     refs: { mesh: artifactRef(shape.taskId, shapeMesh) },
-    params: stageParams,
+    params: {},
     signal,
     onProgress,
     index: 2 + offset,
     total,
-  })
+  }, notes, ['mesh', 'shape_artifact', 'geometry_artifact', 'mesh_glb'].map((key) => ({ [key]: artifactRef(shape.taskId, shapeMesh) })))
   const material = pickArtifact(texture.artifacts, 'material')
-  if (!material) throw new Error('Hunyuan3D texture stage produced no material artifact.')
+  if (!material) throw new Error(`${wanted.model_id} texture stage produced no material artifact.`)
 
-  const exported = await hunyuanStage(config, port, {
+  const exported = await stageTolerant(stage, {
     stage: 'export',
-    refs: {
-      material_artifact: artifactRef(texture.taskId, material),
-      mesh_glb: artifactRef(shape.taskId, shapeMesh),
-    },
-    params: stageParams,
+    refs: { material_artifact: artifactRef(texture.taskId, material), mesh_glb: artifactRef(shape.taskId, shapeMesh) },
+    params: {},
     signal,
     onProgress,
     index: 3 + offset,
     total,
-  })
+  }, notes, [
+    { material_artifact: artifactRef(texture.taskId, material), mesh_glb: artifactRef(shape.taskId, shapeMesh) },
+    { material_artifact: artifactRef(texture.taskId, material), shape_artifact: artifactRef(shape.taskId, shapeMesh) },
+    { material_artifact: artifactRef(texture.taskId, material), geometry_artifact: artifactRef(shape.taskId, shapeMesh) },
+    { shape_artifact: artifactRef(shape.taskId, shapeMesh) },
+    { mesh_glb: artifactRef(shape.taskId, shapeMesh) },
+  ])
   const painted = pickArtifact(exported.artifacts, 'mesh_glb')
-  if (!painted) throw new Error('Hunyuan3D export stage produced no GLB artifact.')
+  if (!painted) throw new Error(`${wanted.model_id} export stage produced no GLB artifact.`)
 
-  const download = await hunyuanCall(config, port, `/v1/tasks/${exported.taskId}/artifacts/${painted.artifact_id}`, {
-    raw: true,
-    timeoutMs: 120000,
-    signal,
-  })
-  if (!Buffer.isBuffer(download) || download.length === 0) throw new Error('Hunyuan3D export download returned no bytes.')
+  const download = await hub3DCall(config, `/tasks/${exported.taskId}/artifacts/${painted.artifact_id}`, { raw: true, timeoutMs: 120000, signal })
+  const bytes = Buffer.isBuffer(download) ? download : Buffer.from(download?.data ?? '')
+  if (bytes.length < 8) throw new Error('The export download returned no bytes.')
   rmSync(dir, { recursive: true, force: true })
-  return { bytes: download, model, filename: painted.filename ?? 'painted.glb', notes }
+  return { bytes, model: wanted.model_id, filename: painted.filename ?? 'painted.glb', notes }
 }
 
 /**
@@ -1749,7 +1845,15 @@ async function runImageTo3D(config, { image, mediaType, name, quality, signal, o
 // MiniMax-H3-Turbo took 3603 s at 1344x768 (49% NPU). LTX is 7.5x faster at the
 // same resolution, so it is preferred whenever it is installed.
 const VIDEO_PREFERENCE = ['Lightricks/LTX-2.5-distilled', 'Pika-Labs/Pika-H3-Flex-Turbo', 'lightx2v/MiniMax-H3-Turbo']
-const VIDEO_SIZE_DEFAULTS = { 'Lightricks/LTX-2.5-distilled': { width: 768, height: 512 } }
+// Each model declares its own canvases, and rejects anything else: LTX renders
+// 768x512 or 1344x768, Wan2.2 only 704x1280 or 1280x704 (121 frames at 24 fps).
+const VIDEO_CANVASES = {
+  'Lightricks/LTX-2.5-distilled': { sizes: [[768, 512], [1344, 768]], default: [768, 512] },
+  'Wan-AI/Wan2.2-TI2V-5B-Turbo': { sizes: [[1280, 704], [704, 1280]], default: [1280, 704] },
+}
+const VIDEO_SIZE_DEFAULTS = Object.fromEntries(
+  Object.entries(VIDEO_CANVASES).map(([id, spec]) => [id, { width: spec.default[0], height: spec.default[1] }]),
+)
 
 /** Rank installed video models: preferred ids first, slower models after. */
 function rankVideoModels(models) {
@@ -1775,11 +1879,23 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
   const notes = []
   let chosen = model
   let modelLoaded = null
+  const suspendNote = (ids) => notes.push(`Suspended ${ids.join(', ')} — the model running this conversation — to make room; it is restored when the render finishes.`)
   if (!chosen) {
-    const picked = await pickVideoModel(config, signal, exec, force, (ids) => notes.push(`Suspended ${ids.join(', ')} — the model running this conversation — to make room; it is restored when the render finishes.`))
+    const picked = await pickVideoModel(config, signal, exec, force, suspendNote)
     chosen = picked.model
     modelLoaded = picked.loaded
     if (modelLoaded?.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
+  } else {
+    // An explicitly named model must still be loaded: it may simply not be running.
+    const running = await deviceModelState(config)
+    if (!running.runningIds.includes(chosen)) {
+      const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+      const meta = installed.find((m) => m.model_id === chosen)
+      if (!meta) throw new Error(`${chosen} is not installed on the device. Installed video models: ${installed.filter((m) => m.type === 'Text-to-Video').map((m) => m.model_id).join(', ') || 'none'}.`)
+      modelLoaded = await ensureModelLoaded(config, chosen, [], { exec, intent: 'video', force, allowSwap: true, onSuspend: suspendNote })
+      if (modelLoaded.state !== 'ready') throw new Error(`Could not load ${chosen}: ${modelLoaded.error ?? 'unknown error'}`)
+      if (modelLoaded.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
+    }
   }
   // LTX only: conditioning on a start frame kernel-faults on the 768x512 canvas
   // (ERR_KERNEL on the hmm submodel after ~25 minutes) but renders at 1344x768.
@@ -1792,6 +1908,15 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
     if (Number(width) === 768 && Number(height) === 512) {
       throw new Error('768x512 with a start frame fails after about 25 minutes with a kernel fault (ERR_KERNEL on the hmm submodel). '
         + 'Use the 1344x768 canvas for conditioned renders; 768x512 is only reliable for text-only clips.')
+    }
+  }
+  const canvas = VIDEO_CANVASES[chosen] ?? null
+  if (canvas && width !== null && height !== null) {
+    const allowed = canvas.sizes.some(([w, h]) => Number(width) === w && Number(height) === h)
+    if (!allowed) {
+      const list = canvas.sizes.map(([w, h]) => `${w}x${h}`).join(', ')
+      throw new Error(`${chosen} only renders ${list} on this firmware: ${width}x${height} is rejected with `
+        + '"unsupported frame bucket". Pass one of those, or omit width and height to use its default.')
     }
   }
   const sizeDefault = VIDEO_SIZE_DEFAULTS[chosen] ?? null
@@ -1888,7 +2013,18 @@ async function pickVideoModel(config, signal, exec = null, force = false, onSusp
   const state = await deviceModelState(config)
   const running = ranked.find((m) => state.runningIds.includes(m.model_id))
   if (running) return { model: running.model_id, loaded: null }
-  const target = ranked[0]
+
+  // Offline, the conversation's own model shares the NPU. Prefer a video model
+  // that fits beside it: Wan2.2 holds 32% where LTX wants 46%, so Wan is the one
+  // that can render while the agent keeps thinking.
+  const conversation = conversationModel(exec)
+  const conversationLoaded = conversation && state.runningIds.includes(conversation)
+  let target = ranked[0]
+  if (conversationLoaded) {
+    const budget = Number(state.npu?.npu_available ?? 100) - VIDEO_CONVERSATION_MARGIN
+    const fits = ranked.find((m) => Number(m.npu_usage ?? 0) <= budget)
+    if (fits) target = fits
+  }
   const loaded = await ensureModelLoaded(config, target.model_id, [], {
     exec, intent: 'video', force, allowSwap: true,
     onSuspend: (ids) => onSuspend?.(ids),
@@ -2000,7 +2136,7 @@ async function runTextTo3D(config, { prompt, quality, signal, onProgress, exec, 
   const shapeParams = quality ? { runtime_profile: quality } : {}
   const imageFile = { field: 'image', name: 'prompt.png', mediaType: generated.mediaType, data: generated.bytes }
 
-  const shape = await hub3DStage(config, { stage: 'shape', files: [imageFile], params: shapeParams, signal, onProgress, index: 2, total: 4 })
+  const shape = await stageTolerant((options) => hub3DStage(config, options), { stage: 'shape', files: [imageFile], params: shapeParams, signal, onProgress, index: 2, total: 4 }, notes)
   const shapeMesh = pickArtifact(shape.artifacts, 'shape')
   if (!shapeMesh) throw new Error('Hunyuan3D shape stage produced no mesh artifact.')
 
@@ -3801,6 +3937,8 @@ export const __inboxTesting = { notifyBackgroundImage }
 
 export const __videoTesting = { runTextToVideo, VIDEO_PREFERENCE, rankVideoModels }
 
+export const __threeDTesting = { hub3DStage, stageTolerant, artifactRef, pickArtifact, allowedList }
+
 export const __capabilityTesting = { surfaceFor, MODEL_SURFACES, UNADAPTED_CAPABILITIES }
 
 export const __leaseTesting = {
@@ -4249,6 +4387,127 @@ export function apply(ctx, config = {}) {
         for (const r of notCallable) lines.push(`- ${r.model} — ${r.reason}`)
       }
       return { text: lines.join('\n'), models: rows }
+    },
+  }))
+
+  // Speech-to-text and embeddings: real device capabilities with no tool until now.
+  registerGuarded(ctx.tools, config, textTool({
+    name: 'tiiny_transcribe',
+    description: 'Transcribe an audio file with the Tiiny (Qwen3-ASR and similar): speech to text, on the device. '
+      + 'Pass a path to a WAV/MP3/FLAC/M4A file; the ASR model is loaded if needed. '
+      + 'Measured at about 16x realtime on firmware 0.1.64, so a minute of audio takes seconds.',
+    parameters: params({
+      audio_path: { type: 'string', description: 'Audio file to transcribe, relative to the working directory.' },
+      model: { type: 'string', description: 'ASR model id. Omit to use whatever ASR model is running, else the first installed.' },
+      language: { type: 'string', description: 'Optional ISO language hint, when the model takes one.' },
+      save_path: { type: 'string', description: 'Where to write the transcript as text. Omit to return it only.' },
+    }, ['audio_path']),
+    timeoutMs: 600000,
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false, required: ['text'],
+        properties: {
+          text: { type: 'string' }, model: { type: 'string' }, path: { type: ['string', 'null'] },
+          audioSeconds: { type: ['number', 'null'] }, notes: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text ? `${value.text}${value.path ? `\n\n(saved to ${value.path})` : ''}` : '(no speech detected)' }],
+    },
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('The Tiiny transcription tool requires an agent session.')
+      const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+      const path = resolve(cwd, String(args.audio_path ?? ''))
+      if (!existsSync(path)) throw new Error(`No audio file at ${path}.`)
+      const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+      const asr = installed.filter((m) => m.type === 'ASR' || (m.capabilities ?? []).includes('asr'))
+      if (asr.length === 0) throw new Error('No ASR model is installed. Add one from Settings → Tiiny.')
+      const state = await deviceModelState(config)
+      const wanted = args.model ? asr.find((m) => m.model_id === args.model) : (asr.find((m) => state.runningIds.includes(m.model_id)) ?? asr[0])
+      if (!wanted) throw new Error(`${args.model} is not an installed ASR model. Installed: ${asr.map((m) => m.model_id).join(', ')}.`)
+      const loaded = await ensureModelLoaded(config, wanted.model_id, [], { exec, intent: 'transcription' })
+      if (loaded.state !== 'ready') throw new Error(`Could not load ${wanted.model_id}: ${loaded.error ?? 'unknown error'}`)
+      const data = readFileSync(path)
+      const form = multipartForm({ model: wanted.model_id, response_format: 'json', ...(args.language ? { language: String(args.language) } : {}) }, [
+        { field: 'file', name: basename(path), mediaType: sniffAudioMediaType(data, path), data },
+      ])
+      const response = await call(config, '/v1/audio/transcriptions', {
+        method: 'POST', host: 'openai.api.tiiny', body: form.body,
+        headers: { 'Content-Type': form.contentType }, signal: exec.signal, timeoutMs: 300000,
+      })
+      const text = String(response?.text ?? response?.data?.text ?? '').trim()
+      const notes = []
+      if (args.save_path) {
+        const target = resolve(cwd, String(args.save_path))
+        mkdirSync(dirname(target), { recursive: true })
+        writeFileSync(target, `${text}\n`)
+        notes.push(`Transcript written to ${target}.`)
+      }
+      return { text, model: wanted.model_id, path: args.save_path ? resolve(cwd, String(args.save_path)) : null, audioSeconds: null, notes }
+    },
+  }))
+
+  registerGuarded(ctx.tools, config, textTool({
+    name: 'tiiny_embed',
+    description: 'Embed text with the Tiiny (Qwen3-Embedding and similar): vectors on the device, for search, clustering or dedupe. '
+      + 'Returns the dimensions and a file path rather than raw floats; pass compare=true to also get cosine similarity between the texts. '
+      + 'Measured at about 20 texts/second for 1024-dimension vectors on firmware 0.1.64.',
+    parameters: params({
+      texts: { type: 'array', items: { type: 'string' }, description: 'Texts to embed (one vector each).' },
+      model: { type: 'string', description: 'Embedding model id. Omit to use whatever embedding model is running, else the first installed.' },
+      compare: { type: 'boolean', description: 'Also return a cosine similarity matrix between the texts.' },
+      save_path: { type: 'string', description: 'Where to write the vectors as JSON. Omit for tiiny-embeddings/<timestamp>.json.' },
+    }, ['texts']),
+    timeoutMs: 600000,
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false, required: ['count', 'dimensions'],
+        properties: {
+          count: { type: 'integer' }, dimensions: { type: 'integer' }, model: { type: 'string' },
+          path: { type: 'string' }, similarities: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+          notes: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render: (_args, value) => {
+        const lines = [`Embedded ${value.count} text(s) into ${value.dimensions}-d vectors with ${value.model.split('/').pop()}.`, `Vectors: ${value.path}`]
+        if (value.similarities) {
+          lines.push('', 'Cosine similarity:')
+          for (const row of value.similarities) lines.push(row.map((x) => x.toFixed(3)).join('  '))
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      const texts = (Array.isArray(args.texts) ? args.texts : []).map((t) => String(t ?? ''))
+      if (texts.length === 0) throw new Error('texts must be a non-empty array of strings.')
+      if (texts.length > 256) throw new Error('Too many texts: 256 per call at most.')
+      if (!exec.agent) throw new Error('The Tiiny embedding tool requires an agent session.')
+      const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+      const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+      const embedders = installed.filter((m) => m.type === 'Text Embedding')
+      if (embedders.length === 0) throw new Error('No embedding model is installed. Add one from Settings → Tiiny.')
+      const state = await deviceModelState(config)
+      const wanted = args.model ? embedders.find((m) => m.model_id === args.model) : (embedders.find((m) => state.runningIds.includes(m.model_id)) ?? embedders[0])
+      if (!wanted) throw new Error(`${args.model} is not an installed embedding model. Installed: ${embedders.map((m) => m.model_id).join(', ')}.`)
+      const loaded = await ensureModelLoaded(config, wanted.model_id, [], { exec, intent: 'embeddings' })
+      if (loaded.state !== 'ready') throw new Error(`Could not load ${wanted.model_id}: ${loaded.error ?? 'unknown error'}`)
+      const response = await call(config, '/v1/embeddings', {
+        method: 'POST', host: 'openai.api.tiiny', body: { model: wanted.model_id, input: texts }, signal: exec.signal, timeoutMs: 300000,
+      })
+      const vectors = (response?.data ?? []).map((row) => row.embedding)
+      if (vectors.length !== texts.length) throw new Error(`The device returned ${vectors.length} vectors for ${texts.length} texts.`)
+      const dimensions = vectors[0]?.length ?? 0
+      const target = args.save_path
+        ? resolve(cwd, String(args.save_path))
+        : join(cwd, 'tiiny-embeddings', `embeddings-${new Date().toISOString().replace(/[:.]/g, '-')}.json`)
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, JSON.stringify({ model: wanted.model_id, dimensions, texts, vectors }, null, 2))
+      let similarities
+      if (args.compare) {
+        const dot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0)
+        const norm = (a) => Math.sqrt(dot(a, a)) || 1
+        similarities = vectors.map((a) => vectors.map((b) => Number((dot(a, b) / (norm(a) * norm(b))).toFixed(4))))
+      }
+      return { count: vectors.length, dimensions, model: wanted.model_id, path: target, ...(similarities ? { similarities } : {}), notes: [] }
     },
   }))
 
@@ -4709,6 +4968,7 @@ export function apply(ctx, config = {}) {
         image_path: { type: 'string', description: 'Source image (PNG/JPEG/WebP/GIF), absolute or relative to the session working directory. A clean single subject on a plain background works best.' },
         save_path: { type: 'string', description: 'Where to save the .glb, absolute or relative to the working directory. Omit for tiiny-3d/ under the working directory.' },
         quality: { type: 'string', enum: ['fast', 'balance', 'quality'], description: 'Inference and asset quality tier. Omit for the device default (balance).' },
+        model: { type: 'string', description: 'Image-to-3D model id (Tencent/Hunyuan3d-2.1, microsoft/TRELLIS.2-4B). Omit to use whichever is running, else the first installed.' },
         background: { type: 'boolean', description: 'Default true: start a harness background job and return its id at once. The pipeline loads the model first and runs for several minutes, so this is the only practical mode for a first run; progress and ETA appear in the conversation and the Jobs list, and the completion notice carries the saved path.' },
         preprocess: { type: 'boolean', description: 'Normalize contrast and isolate the subject before the 3D stages (default true). Turn off only when the input is already a clean, isolated cutout.' },
               force: { type: 'boolean', description: 'Take the device even if another session is using it. The guard refuses a load that would displace a render or model another session holds; this overrides that.' },
@@ -4781,6 +5041,7 @@ export function apply(ctx, config = {}) {
             onProgress,
             exec,
             force: args.force === true,
+            model: args.model ?? null,
             preprocess: args.preprocess !== false && !(config.threeD && config.threeD.preprocess === false),
           })
           mkdirSync(dirname(target), { recursive: true })
@@ -4792,6 +5053,7 @@ export function apply(ctx, config = {}) {
         if (args.background === false) {
           const result = await runImageTo3D(config, {
             image: source, mediaType, name: basename(sourcePath), quality, signal: exec.signal, exec, force: args.force === true,
+            model: args.model ?? null,
             preprocess: args.preprocess !== false && !(config.threeD && config.threeD.preprocess === false),
           })
           mkdirSync(dirname(target), { recursive: true })

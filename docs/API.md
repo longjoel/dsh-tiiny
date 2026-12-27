@@ -131,6 +131,32 @@ Two traps: **params are per stage** (`runtime_profile` on `texture` is a 400), a
 the service runs **one task at a time** (`SERVER_BUSY` otherwise). A shape task
 takes about 15 minutes on this device, most of it volume decoding.
 
+### The pipeline is model-specific too
+
+Every model names its stage parameters and its input references differently, and
+the device only tells you what is wrong one field at a time. Measured between the
+two installed image-to-3D models:
+
+| | `hunyuan3d` | `trellis2` |
+| --- | --- | --- |
+| shape params | `runtime_profile` | `shape_steps`, `sparse_steps`, `pipeline_type` |
+| texture inputs | image + `mesh` | `shape_artifact` only — **the image is rejected** |
+| texture params | `paint_step`, `guidance_scale`, `export` | — |
+| export inputs | `material_artifact` + `mesh_glb` | `material_artifact` + **`shape_artifact`** |
+| stages | background, shape, simplify, render, texture, export | background, shape, simplify, texture, export |
+| shape artifact | `shape` (GLB) | `shape` (zip) + `shape_preview` (GLB) |
+
+The device states the requirement in its own errors: `Unsupported inputs for
+trellis2/texture: ['image']; allowed=[…]`, `Missing stage input 'shape_artifact'`,
+`Unknown input reference field: mesh`. Submitting a stage with no inputs at all is
+the cheapest probe for what it needs — it answers `Missing stage input '<name>'`.
+
+The plugin therefore tries params and reference names in order and adapts, rather
+than hard-coding one vendor's dialect. `TIINY_DEBUG_3D=1` logs every submission.
+
+Measured end to end on the same 512² input: **Hunyuan3D ≈ 15 min**, **TRELLIS.2
+≈ 105 s** for a textured GLB (8 MB, 68,778 vertices).
+
 ## Capability map: what is actually reachable
 
 The hub routes by capability — `/v1/<capability>/…` — and answers

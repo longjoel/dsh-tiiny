@@ -60,13 +60,32 @@ take a description and no speaker — asking for the wrong one returns
 | `Qwen/Qwen3-Embedding-0.6B` | 0.9 GiB | 2.2 s | **20.5 texts/s** (1024-d) |
 | `vllm-sr/d3-lite` | 1.1 GiB | 2.7 s | *not exposed*: capability `systemone`, no hub adapter |
 
+## 3D and video
+
+Measured end to end on the same 512² input / 5 s clip:
+
+| Model | Size | Measured |
+| --- | --- | --- |
+| `microsoft/TRELLIS.2-4B` (image→3D) | 9.6 GiB | **105 s** → 8 MB textured GLB, 68,778 vertices |
+| `Tencent/Hunyuan3d-2.1` (image→3D) | 10.2 GiB | **543 s** → 11.2 MB painted GLB |
+| `Wan-AI/Wan2.2-TI2V-5B-Turbo` (video) | 11.2 GiB | **291 s** at 1280×704 (its only canvas) |
+| `Lightricks/LTX-2.5-distilled` (video) | 33.4 GiB | **139 s** at 768×512, **480 s** at 1344×768 |
+
+Two things follow for offline use, where the chat model must stay resident:
+
+- **TRELLIS is five times faster than Hunyuan3D** for image→3D and is now the
+  better default.
+- **Wan2.2 costs 32% NPU against LTX's 46%.** A 48% chat model plus Wan fits
+  (80%); plus LTX it does not (94%). So when a conversation is running, Wan is the
+  video model that can render without evicting the agent's own model — and it is
+  faster than LTX at the higher resolution (291 s at 1280×704 vs 480 s at 1344×768).
+
 ## Not benchmarked here
 
-- **Video** (`--tier heavy`): a single 5 s clip is 139 s at 768×512 and ~480 s at
-  1344×768 conditioned, so a pass over the installed video models is a long run.
-  See [API.md](API.md) for the measured video figures.
-- **3D**: a text→3D pass is roughly 15 minutes end to end (render, shape, texture,
-  export) and produces a ~21 MB textured GLB.
+- **Music**: never completed on this firmware — `/v1/music` exists on 0.1.64 but
+  answers "no model serving music" with a model loaded, and `ACE-Music-V1-Flash`
+  cannot launch (`status: error`). Nothing to measure yet.
+- **Rerank / OCR**: the hub adapts both, but no such model is installed.
 - **Music**: never completed on this firmware — `/v1/music` exists on 0.1.64 but
   answers "no model serving music" with a model loaded, and `ACE-Music-V1-Flash`
   cannot launch (`status: error`). Nothing to measure yet.

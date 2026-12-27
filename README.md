@@ -22,8 +22,10 @@ Everything else works without it.
 | --- | --- |
 | **Speech** | `tiiny_speech` — one tool for a described voice (`describe=`, saved with `name=`), a saved voice (`voice=`), or a preset (`preset=`) — plus `tiiny_speech_voices` to list what exists |
 | **Images** | `tiiny_image_generate`, `tiiny_image_edit` on the device's image models |
-| **3D** | `tiiny_image_to_3d`: Hunyuan3D shape → texture → painted GLB |
+| **3D** | `tiiny_image_to_3d` (Hunyuan3D *or* TRELLIS.2 — 543 s vs **105 s**), `tiiny_text_to_3d` |
 | **Modeling** | `tiiny_cad`, `tiiny_cad_inspect`: parametric parts with Sculta-Pipe, STEP/GLB/3MF export and studio renders — on the host, no device needed |
+| **Speech in** | `tiiny_transcribe` — speech to text on the device (16× realtime) |
+| **Vectors** | `tiiny_embed` — embeddings plus cosine similarity, for search and dedupe |
 | **Device** | `tiiny_status`, `tiiny_models`, `tiiny_load`, `tiiny_unload`, `tiiny_wifi`, `tiiny_jobs`, `tiiny_activity`, `tiiny_capabilities` — and **device leases** so concurrent workspaces do not evict each other ([docs/SHARED-DEVICE.md](docs/SHARED-DEVICE.md)) |
 | **Media** | `media_trace`, `media_svg_render`, `media_svg_animate`, `media_keyframes`, `media_assemble` on the host |
 
