@@ -1885,18 +1885,11 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
     chosen = picked.model
     modelLoaded = picked.loaded
     if (modelLoaded?.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
-  } else {
-    // An explicitly named model must still be loaded: it may simply not be running.
-    const running = await deviceModelState(config)
-    if (!running.runningIds.includes(chosen)) {
-      const installed = (await api(config, '/api/v1/models/'))?.data ?? []
-      const meta = installed.find((m) => m.model_id === chosen)
-      if (!meta) throw new Error(`${chosen} is not installed on the device. Installed video models: ${installed.filter((m) => m.type === 'Text-to-Video').map((m) => m.model_id).join(', ') || 'none'}.`)
-      modelLoaded = await ensureModelLoaded(config, chosen, [], { exec, intent: 'video', force, allowSwap: true, onSuspend: suspendNote })
-      if (modelLoaded.state !== 'ready') throw new Error(`Could not load ${chosen}: ${modelLoaded.error ?? 'unknown error'}`)
-      if (modelLoaded.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
-    }
   }
+  // (an explicitly named model is loaded further down, after the pure argument
+  // validation — so a bad canvas is refused even with no device attached)
+  // Pure argument validation comes before any device call, so a request the model
+  // can never serve is refused even with no device attached.
   // LTX only: conditioning on a start frame kernel-faults on the 768x512 canvas
   // (ERR_KERNEL on the hmm submodel after ~25 minutes) but renders at 1344x768.
   if (image && /ltx/i.test(chosen)) {
@@ -1924,6 +1917,18 @@ async function runTextToVideo(config, { prompt, model = null, image = null, sign
     width = width ?? sizeDefault.width
     height = height ?? sizeDefault.height
     notes.push(`Defaulted to ${width}x${height} for ${chosen}; pass width and height to change it.`)
+  }
+  // An explicitly named model must still be loaded: it may simply not be running.
+  if (model) {
+    const running = await deviceModelState(config)
+    if (!running.runningIds.includes(chosen)) {
+      const installed = (await api(config, '/api/v1/models/'))?.data ?? []
+      const meta = installed.find((m) => m.model_id === chosen)
+      if (!meta) throw new Error(`${chosen} is not installed on the device. Installed video models: ${installed.filter((m) => m.type === 'Text-to-Video').map((m) => m.model_id).join(', ') || 'none'}.`)
+      modelLoaded = await ensureModelLoaded(config, chosen, [], { exec, intent: 'video', force, allowSwap: true, onSuspend: suspendNote })
+      if (modelLoaded.state !== 'ready') throw new Error(`Could not load ${chosen}: ${modelLoaded.error ?? 'unknown error'}`)
+      if (modelLoaded.evicted?.length) notes.push(`The device unloaded ${modelLoaded.evicted.join(', ')} to make room for ${chosen}.`)
+    }
   }
   if (/minimax/i.test(chosen)) {
     notes.push(`${chosen} is about 7.5x slower than Lightricks/LTX-2.5-distilled for the same output; install LTX if you want faster iteration.`)
