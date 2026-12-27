@@ -107,6 +107,8 @@ const postCases = [
   ['/speak', {}, 'text is required'],
   ['/ensure', {}, 'model is required'],
   ['/wifi', { action: 'nonsense' }, 'unsupported action'],
+  // Clearing finished jobs must never remove a running one (see the strip bug).
+  ['/job/clear', {}, ''],
 ]
 for (const [path, body, expect] of postCases) {
   const r = await call('POST', path, body)

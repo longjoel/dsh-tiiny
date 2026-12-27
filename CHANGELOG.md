@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.36.1] - 2026-12-27
+
+### Fixed
+
+- **The "Waiting on Tiiny" strip never shrank.** Finished jobs stayed in it for the
+  life of the session with no way to remove them. A finished job is now shown for
+  two minutes and then drops out, the strip disappears entirely when nothing is
+  running or recently finished, and a **Clear** button removes finished jobs
+  immediately. `POST /tiiny/api/job/clear` does the same on the host and never
+  touches a running job.
+- **Six images made the conversation unreadable.** Turn-tail images rendered at up
+  to 420 px tall, stacked one per tool result: six renders is ~2,500 px of image
+  above the text. They are now 200×140 thumbnails in a wrapping row, with click to
+  enlarge, so a turn with ten images still has its text on screen.
+
 ## [0.36.0] - 2026-12-26
 
 ### Added

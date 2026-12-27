@@ -4013,7 +4013,7 @@ function formatRunning(running) {
 export const __testing = { formatEta, tiinyJobs, startTiinyJob, normalizeFor3D, isolateLocally, imageStats, prepare3DInput, deviceContext, cleanupAudit, imageModelSummary, PLUGIN_VERSION }
 
 /** Speech tool registration, exported so a test can run it against a real job registry. */
-export const __jobTesting = { registerSpeechTools, startTiinyJob }
+export const __jobTesting = { registerSpeechTools, startTiinyJob, tiinyJobs }
 
 /** Speech engine internals for tests: pure helpers plus the real device calls. */
 export const __inboxTesting = { notifyBackgroundImage }
@@ -6387,6 +6387,18 @@ export function apply(ctx, config = {}) {
           if (route === '/provider/key') {
             return send(200, await syncProviderCredential(ctx, config))
           }
+          if (req.method === 'POST' && route === '/job/clear') {
+            const session = body.session ?? null
+            let removed = 0
+            for (const [key, entry] of [...tiinyJobs.entries()]) {
+              if (entry.status === 'running') continue
+              if (session && entry.sessionId !== null && entry.sessionId !== session) continue
+              tiinyJobs.delete(key)
+              removed += 1
+            }
+            return send(200, { removed })
+          }
+
           if (route === '/job/kill') {
             const entry = findTiinyJob(body.id)
             if (!entry) return send(404, { error: 'job not found' })
