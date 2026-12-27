@@ -5,9 +5,27 @@ Describe a voice and keep it. Generate and edit images on the NPU. Turn a pictur
 into a 3D model, a song into a file, an image into an SVG. All of it runs on the
 device: no API keys, no per-token bill.
 
-**Everything it produces opens in the harness's document pane**: a `.glb` in an
-interactive 3D viewer (orbit, zoom, triangle count), `.mp4` and `.wav`/`.mp3` with
-players, `.svg`/`.png` as images, `.json`/`.txt` as text. Nothing a tool writes is
+![A snow globe diorama: walnut base, snow mound, fir tree with a gold star, drifting snow — modelled and rendered on the host in under a second](docs/media/snow-globe.png)
+
+## What's new in 0.37
+
+A holiday point release, because two days of work produced more than changelog
+lines can carry. The snow globe above is `tiiny_cad`, the carol beside it
+([`snow-globe-carol.mp3`](docs/media/snow-globe-carol.mp3)) is `tiiny_music`, and
+neither touched a network.
+
+| | |
+| --- | --- |
+| **Every model category is callable** | 28 tools reach all 19 installed models. Music, image→SVG and Jev classification were documented as "unreachable" for two releases; the official reference showed the endpoints, and they work: a song in 62 s, an editable SVG in 9 s, a routing decision with probabilities in 1 s |
+| **Everything previews** | `.glb` in an interactive 3D viewer, `.mp4`/`.wav`/`.mp3` with players, `.svg`/`.png` as images, `.json`/`.txt` as text — in the document pane, not a path in a result |
+| **A creative mode** | the `creative` preset asks about taste before spending on it, and prefers the device over any other media plugin |
+| **Files that name themselves** | `brass-desk-lamp-green-shade-3f9a2c.png` instead of a timestamp; every asset recorded under `.tiiny-assets/` with provenance, deduped by content, rejectable with a reason |
+| **A shared device that behaves** | leases say who holds what, a load that would displace another session is refused, and the model running your conversation is never evicted — it is suspended and resumed instead |
+| **Measured, not guessed** | TRELLIS.2 renders a textured GLB in 105 s against Hunyuan3D's 543 s; `Qwen4-35B` decodes 31.6 tok/s; `Z-Image` draws 1024² in 30 s. `npm run bench` re-measures it all |
+
+Ask for a voice described in words and keep it. Turn a photo into a textured 3D
+model, a prompt into a 5-second clip, an image into editable vector art, or a
+caption into a song. Nothing leaves the machine, and nothing a tool produces is
 just a path in a result — see [File previews](#file-previews).
 
 This is a plugin, not a standalone app: it gives [DeepSeek Harness](https://github.com/deepseek-ai)

@@ -311,14 +311,14 @@ Returns: `path`, `model`, `bytes`, `seconds`, `notes`.
 
 ### `tiiny_music`
 
-Generate a song or instrumental on a running music model (m-a-p/YuE2-3B and similar) from a style caption and optional lyrics. POSTs /v1/music/generate/<format> with {model, config:{caption, lyrics}} and returns raw audio. Measured: a full song takes about 3.5 minutes and produces minutes of audio (one YuE2 run gave 23.7 MB of WAV); the device keeps it for about an hour.
+Generate a song or an instrumental on a running music model (m-a-p/YuE2-3B and similar) from a style caption and optional lyrics. With lyrics it is a song; with only a prompt it is instrumental background music (the device requires generation_type=bgm for that). POSTs /v1/music/generate/<format> with {model, config:{caption, lyrics}} and returns raw audio. Measured: a full song takes about 3.5 minutes and produces minutes of audio (one YuE2 run gave 23.7 MB of WAV); the device keeps it for about an hour.
 
 *Deadline: 1800 s*
 
 | Parameter | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `prompt` | string | yes | Style and mood, e.g. "warm acoustic guitar, gentle rain, contemplative". |
-| `lyrics` | string | no | Optional lyrics or a vocal description, if the model takes them. |
+| `lyrics` | string | no | Optional lyrics with section tags, e.g. "[verse] walking through the lights\n[chorus] we sing along". Omit for an instrumental. |
 | `model` | string | no | Music model id. Omit to use a running one, else the first installed. |
 | `format` | enum: wav \| mp3 | no | Audio format (default wav). mp3 is fetched from the same generation. |
 | `save_path` | string | no | Where to save the audio. Omit for tiiny-music/. |

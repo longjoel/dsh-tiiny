@@ -2176,9 +2176,12 @@ async function runMusic(config, { prompt, lyrics = null, model = null, signal, o
   // it returned "no model serving music".
   const { model: chosen } = await musicInstance(config, model, signal, exec, force)
   const notes = []
+  // Music models differ in what they accept. `text2music` (YuE2) requires lyrics
+  // and rejects generation_type=bgm; a caption alone is not enough for it. Send
+  // what we have and turn the device's own complaint into advice.
   const config_ = {
     caption: String(prompt ?? '').trim(),
-    ...(lyrics ? { lyrics: String(lyrics) } : {}),
+    ...(lyrics ? { lyrics: String(lyrics), generation_type: 'mixed' } : {}),
   }
   onProgress?.({ line: `generating with ${chosen} (a song takes several minutes)`, stage: 'music', percent: 0, eta: null })
   // One dropped connection is a network event, not a failed generation. Try twice.
@@ -2199,6 +2202,12 @@ async function runMusic(config, { prompt, lyrics = null, model = null, signal, o
       break
     } catch (error) {
       const message = String(error?.message ?? error)
+      // The device's own complaint about lyrics is worth translating: this model
+      // cannot make an instrumental, and saying so saves the next attempt.
+      if (/lyric_text|generation_type is not supported/i.test(message)) {
+        throw new Error('This music model needs lyrics: it is a text2music model, and a caption alone is not enough. '
+          + 'Pass lyrics="[verse] …\\n[chorus] …" — public-domain words are fine — to generate a song.')
+      }
       if (attempt === 2 || !/ETIMEDOUT|ECONNRESET|socket hang up|Cannot reach/i.test(message)) throw error
       notes.push(`The connection dropped mid-generation; retried once (${message.slice(0, 80)}).`)
     }
@@ -5560,12 +5569,13 @@ export function apply(ctx, config = {}) {
     registerGuarded(child.tools, config, {
       name: 'tiiny_music',
       timeoutMs: 1800000,
-      description: 'Generate a song or instrumental on a running music model (m-a-p/YuE2-3B and similar) from a style caption and optional lyrics. '
+      description: 'Generate a song or an instrumental on a running music model (m-a-p/YuE2-3B and similar) from a style caption and optional lyrics. '
+        + 'With lyrics it is a song; with only a prompt it is instrumental background music (the device requires generation_type=bgm for that). '
         + 'POSTs /v1/music/generate/<format> with {model, config:{caption, lyrics}} and returns raw audio. '
         + 'Measured: a full song takes about 3.5 minutes and produces minutes of audio (one YuE2 run gave 23.7 MB of WAV); the device keeps it for about an hour.',
       parameters: params({
         prompt: { type: 'string', description: 'Style and mood, e.g. "warm acoustic guitar, gentle rain, contemplative".' },
-        lyrics: { type: 'string', description: 'Optional lyrics or a vocal description, if the model takes them.' },
+        lyrics: { type: 'string', description: 'Optional lyrics with section tags, e.g. "[verse] walking through the lights\\n[chorus] we sing along". Omit for an instrumental.' },
         model: { type: 'string', description: 'Music model id. Omit to use a running one, else the first installed.' },
         format: { type: 'string', enum: ['wav', 'mp3'], description: 'Audio format (default wav). mp3 is fetched from the same generation.' },
         save_path: { type: 'string', description: 'Where to save the audio. Omit for tiiny-music/.' },

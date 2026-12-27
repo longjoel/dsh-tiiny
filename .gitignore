@@ -28,3 +28,6 @@ furniture/
 
 # Benchmark output is evidence, not source; keep the runs out of git.
 bench/
+
+# Per-workspace asset store produced by the plugin itself.
+.tiiny-assets/
