@@ -3966,7 +3966,13 @@ function textTool({ name: toolName, description, parameters, execute, timeoutMs,
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args, exec) {
-      return await execute(args ?? {}, exec)
+      const value = await execute(args ?? {}, exec)
+      // A tool that returns { text, ...fields } without declaring an object schema
+      // must still answer its declared type: the harness rejects anything else with
+      // "returned invalid output: value must be a string", which reads as a harness
+      // fault rather than a missing schema here.
+      if (!output && value && typeof value === 'object' && typeof value.text === 'string') return value.text
+      return value
     },
   }
 }
@@ -4001,6 +4007,14 @@ function jobsOutput() {
         jobs: { type: 'array', items: jobShape, description: 'Every Tiiny job in this conversation.' },
       },
     },
+    render: (_args, value) => [{ type: 'text', text: value?.text ?? '' }],
+  }
+}
+
+/** Output declaration for a tool whose result is text plus a few fields. */
+function textWithFields(properties) {
+  return {
+    schema: { type: 'object', additionalProperties: false, required: ['text'], properties: { text: { type: 'string' }, ...properties } },
     render: (_args, value) => [{ type: 'text', text: value?.text ?? '' }],
   }
 }
@@ -4527,6 +4541,10 @@ export function apply(ctx, config = {}) {
       status: { type: 'string', enum: ['approved', 'rejected', 'pending'], description: 'Filter by status for action=list.' },
       older_than_days: { type: 'number', description: 'For prune: only remove rejected assets older than this. Default 7.' },
     }),
+    output: textWithFields({
+      path: { type: 'string', description: 'The workspace file this action produced or referred to.' },
+      assets: { type: 'integer', description: 'How many assets the listing covered.' },
+    }),
     async execute(args, exec) {
       if (!exec.agent) throw new Error('The Tiiny asset store requires an agent session.')
       const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
@@ -4625,6 +4643,19 @@ export function apply(ctx, config = {}) {
       + 'For every installed model: its capability, the hub endpoint that serves it, the fields that endpoint needs, or why it has none. '
       + 'Ask this before calling a model whose type you are not sure about — an SVG or music model can be installed and running and still have no reachable endpoint.',
     parameters: params({ view: { type: 'string', enum: ['installed', 'running'], description: 'Only show models that are currently loaded. Default installed.' } }),
+    output: textWithFields({
+      models: {
+        type: 'array',
+        description: 'One row per model: what it is, whether it is loaded, and the endpoint that can call it (null when none can).',
+        items: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            model: { type: 'string' }, type: { type: 'string' }, capability: { type: 'string' }, loaded: { type: 'boolean' },
+            endpoint: { type: 'string' }, call: { type: 'string' }, reason: { type: 'string' }, sizeGiB: { type: 'number' },
+          },
+        },
+      },
+    }),
     async execute(args) {
       const wanted = args.view === 'running' ? 'running' : 'installed'
       const [installed, running, hubModels] = await Promise.all([
@@ -4924,6 +4955,14 @@ export function apply(ctx, config = {}) {
       + 'in-flight video jobs, and the leases other agent sessions hold on the device. '
       + 'Ask this before starting a long render or loading a model: the device is shared, and a load that does not fit will displace another session mid-work.',
     parameters: params(),
+    output: textWithFields({
+      npuFree: { type: 'number', description: 'Free NPU units, when the device reports them.' },
+      working: { type: 'array', description: 'Models computing right now.', items: { type: 'object', additionalProperties: true } },
+      loaded: { type: 'array', description: 'Models in NPU memory, with port and in-flight requests.', items: { type: 'object', additionalProperties: true } },
+      pending: { type: 'array', items: { type: 'string' } },
+      jobs: { type: 'array', description: 'Video or 3D jobs in flight.', items: { type: 'object', additionalProperties: true } },
+      holders: { type: 'array', description: 'Leases other sessions hold.', items: { type: 'object', additionalProperties: true } },
+    }),
     async execute(args, exec) {
       const session = exec?.agent?.id ?? null
       const [npu, running, videos] = await Promise.all([

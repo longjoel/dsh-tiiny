@@ -16,6 +16,8 @@ Show what the Tiiny is doing right now and who is doing it: running models with 
 
 *No parameters.*
 
+Returns: `text`, `npuFree`, `working`, `loaded`, `pending`, `jobs`, `holders`.
+
 ### `tiiny_capabilities`
 
 Which models on the Tiiny can actually be called, and as what. For every installed model: its capability, the hub endpoint that serves it, the fields that endpoint needs, or why it has none. Ask this before calling a model whose type you are not sure about — an SVG or music model can be installed and running and still have no reachable endpoint.
@@ -25,6 +27,8 @@ Which models on the Tiiny can actually be called, and as what. For every install
 | Parameter | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `view` | enum: installed \| running | no | Only show models that are currently loaded. Default installed. |
+
+Returns: `text`, `models`.
 
 ### `tiiny_jobs`
 
@@ -107,6 +111,8 @@ Curate what this workspace has generated: list the asset store, inspect one, app
 | `kind` | string | no | Filter by kind (image, 3d, video, music, svg) for action=list. |
 | `status` | enum: approved \| rejected \| pending | no | Filter by status for action=list. |
 | `older_than_days` | number | no | For prune: only remove rejected assets older than this. Default 7. |
+
+Returns: `text`, `path`, `assets`.
 
 ## Images
 
